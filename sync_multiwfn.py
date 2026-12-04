@@ -203,6 +203,40 @@ def extract_archive(
     return match.group(1)
 
 
+def _read_build_sources(source_dir: Path) -> list[str]:
+    """Read the common objects assignment and its explicit source rules."""
+    makefile = (source_dir / "Makefile").read_text(encoding="utf-8")
+    makefile = re.sub(r"(?m)#.*$", "", makefile.replace("\\\n", " "))
+    object_lists = re.findall(r"(?m)^ *objects[ \t]*=[ \t]*(.*)$", makefile)
+    if len(object_lists) != 1 or not object_lists[0].strip():
+        raise SyncError(
+            "upstream Makefile must define one nonempty common objects list"
+        )
+
+    libreta_dir = re.search(r"(?m)^ *LIBRETAPATH[ \t]*=[ \t]*(\S+)", makefile)
+    if libreta_dir:
+        makefile = makefile.replace("${LIBRETAPATH}", libreta_dir[1])
+
+    sources = []
+    for obj in object_lists[0].split():
+        matches = re.findall(rf"(?m)^ *{re.escape(obj)}[ \t]*:[ \t]*(\S+)", makefile)
+        if len(matches) != 1:
+            raise SyncError(
+                f"upstream Makefile must give {obj} one explicit source rule"
+            )
+        source = matches[0]
+        path = PurePosixPath(source)
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_./-]+\.(?:[fF](?:90)?|c)", source)
+            or path.is_absolute()
+            or ".." in path.parts
+            or not (source_dir / path).is_file()
+        ):
+            raise SyncError(f"invalid source {source!r} for {obj} in upstream Makefile")
+        sources.append(path.as_posix())
+    return sources
+
+
 def directory_digest(directory: Path) -> str:
     """Hash relative file names and bytes in a deterministic order."""
 
@@ -246,8 +280,13 @@ def load_manifest(path: Path) -> dict[str, Any] | None:
     return value
 
 
-def replace_directory(current: Path, replacement: Path) -> None:
-    """Replace a managed directory while keeping a rollback path on failure."""
+def _replace_snapshot(
+    current: Path,
+    replacement: Path,
+    manifest_path: Path,
+    manifest_update: dict[str, Any] | None,
+) -> None:
+    """Replace the sources and publish any accompanying manifest update."""
 
     current.parent.mkdir(parents=True, exist_ok=True)
     backup: Path | None = None
@@ -260,10 +299,16 @@ def replace_directory(current: Path, replacement: Path) -> None:
         backup.rmdir()
         current.rename(backup)
 
+    installed = False
     try:
         replacement.rename(current)
+        installed = True
+        if manifest_update is not None:
+            write_manifest(manifest_path, manifest_update)
     except OSError:
-        if backup is not None and not current.exists():
+        if installed:
+            current.rename(replacement)
+        if backup is not None:
             backup.rename(current)
         raise
     else:
@@ -331,12 +376,18 @@ def synchronize(
             "source_version": source_version,
             "archive_size_bytes": download.size_bytes,
             "download_sha256": download.sha256,
+            "build_sources": _read_build_sources(staged_source),
         }
         manifest_changed = manifest != new_manifest
 
         if source_changed:
-            replace_directory(source_path, staged_source)
-        if manifest_changed:
+            _replace_snapshot(
+                source_path,
+                staged_source,
+                manifest_file,
+                new_manifest if manifest_changed else None,
+            )
+        elif manifest_changed:
             write_manifest(manifest_file, new_manifest)
 
         return SyncResult(

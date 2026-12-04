@@ -12,8 +12,10 @@ for the manual and official downloads.
 The daily workflow imports the
 [latest upstream archive](http://sobereva.com/multiwfn/misc/Multiwfn_latest_src_Linux.zip)
 into `src/` without local modifications and records updates as Git commits.
-`upstream.json` stores the source version, download URL, archive size, and
-locally calculated SHA-256 fingerprint.
+`upstream.json` records the archive metadata and the build sources from the
+common `objects =` list and explicit rules in `src/Makefile`. CMake uses this
+list for both build variants and selects the graphics and fractional derivative
+sources according to the build options.
 
 ## Building
 

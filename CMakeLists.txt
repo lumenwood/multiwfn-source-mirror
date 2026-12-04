@@ -28,7 +28,6 @@ if(MULTIWFN_GNU_HOT_OPT_LEVEL AND NOT MULTIWFN_GNU_HOT_OPT_LEVEL MATCHES "^O[0-3
 endif()
 
 set(MULTIWFN_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
-include(cmake/prepare_frj_source.cmake)
 set(CMAKE_Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/mod")
 set(CMAKE_Fortran_PREPROCESS ON)
 
@@ -227,68 +226,21 @@ set_source_files_properties(
   PROPERTIES Fortran_PREPROCESS OFF
 )
 
-set(MULTIWFN_SOURCES
-  ${MULTIWFN_GRAPHICS_SOURCES}
-  "${MULTIWFN_SOURCE_DIR}/define.f90"
-  "${MULTIWFN_SOURCE_DIR}/util.f90"
-  "${MULTIWFN_SOURCE_DIR}/plot.f90"
-  "${MULTIWFN_SOURCE_DIR}/Bspline.f90"
-  "${MULTIWFN_SOURCE_DIR}/sym.F"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/libreta.f90"
-  "${MULTIWFN_SOURCE_DIR}/function.f90"
-  "${MULTIWFN_SOURCE_DIR}/GUI.f90"
-  "${MULTIWFN_SOURCE_DIR}/sub.f90"
-  "${MULTIWFN_SOURCE_DIR}/integral.f90"
-  "${MULTIWFN_SOURCE_DIR}/Lebedev-Laikov.F"
-  "${MULTIWFN_SOURCE_DIR}/DFTxclib.F"
-  "${MULTIWFN_SOURCE_DIR}/edflib.f90"
-  "${MULTIWFN_SOURCE_DIR}/fparser.f90"
-  "${MULTIWFN_SOURCE_DIR}/fileIO.f90"
-  "${MULTIWFN_SOURCE_DIR}/spectrum.f90"
-  "${MULTIWFN_SOURCE_DIR}/DOS.f90"
-  "${MULTIWFN_SOURCE_DIR}/2eint.f90"
-  "${MULTIWFN_SOURCE_DIR}/Multiwfn.f90"
-  "${MULTIWFN_SOURCE_DIR}/0123dim.f90"
-  "${MULTIWFN_SOURCE_DIR}/LSB.f90"
-  "${MULTIWFN_SOURCE_DIR}/population.f90"
-  "${MULTIWFN_FRJ_SOURCE}"
-  "${MULTIWFN_SOURCE_DIR}/orbcomp.f90"
-  "${MULTIWFN_SOURCE_DIR}/bondorder.f90"
-  "${MULTIWFN_SOURCE_DIR}/topology.f90"
-  "${MULTIWFN_SOURCE_DIR}/excittrans.f90"
-  "${MULTIWFN_SOURCE_DIR}/otherfunc.f90"
-  "${MULTIWFN_SOURCE_DIR}/otherfunc2.f90"
-  "${MULTIWFN_SOURCE_DIR}/otherfunc3.f90"
-  "${MULTIWFN_SOURCE_DIR}/O1.f90"
-  "${MULTIWFN_SOURCE_DIR}/surfana.f90"
-  "${MULTIWFN_SOURCE_DIR}/procgriddata.f90"
-  "${MULTIWFN_SOURCE_DIR}/AdNDP.f90"
-  "${MULTIWFN_SOURCE_DIR}/fuzzy.f90"
-  "${MULTIWFN_SOURCE_DIR}/CDA.f90"
-  "${MULTIWFN_SOURCE_DIR}/basin.f90"
-  "${MULTIWFN_SOURCE_DIR}/orbloc.f90"
-  "${MULTIWFN_SOURCE_DIR}/visweak.f90"
-  "${MULTIWFN_SOURCE_DIR}/EDA.f90"
-  "${MULTIWFN_SOURCE_DIR}/CDFT.f90"
-  "${MULTIWFN_SOURCE_DIR}/ETS_NOCV.f90"
-  "${MULTIWFN_SOURCE_DIR}/atmraddens.f90"
-  "${MULTIWFN_SOURCE_DIR}/NAONBO.f90"
-  "${MULTIWFN_SOURCE_DIR}/grid.f90"
-  "${MULTIWFN_SOURCE_DIR}/PBC.f90"
-  "${MULTIWFN_SOURCE_DIR}/hyper_polar.f90"
-  "${MULTIWFN_SOURCE_DIR}/deloc_aromat.f90"
-  "${MULTIWFN_SOURCE_DIR}/cp2kmate.f90"
-  "${MULTIWFN_SOURCE_DIR}/minpack.f90"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/blockhrr_012345.f90"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/ean.f90"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/hrr_012345.f90"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/eanvrr_012345.f90"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/boysfunc.f90"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/naiveeri.f90"
-  "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/ryspoly.f90"
-  "${MULTIWFN_SOURCE_DIR}/ext/2F2.f90"
-  "${MULTIWFN_2F2_C_SOURCE}"
-)
+set(upstream_manifest "${CMAKE_CURRENT_SOURCE_DIR}/upstream.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${upstream_manifest}")
+file(READ "${upstream_manifest}" upstream_metadata)
+string(JSON source_count LENGTH "${upstream_metadata}" build_sources)
+if(source_count EQUAL 0)
+  message(FATAL_ERROR "build_sources in ${upstream_manifest} must list the upstream sources")
+endif()
+
+math(EXPR last_source_index "${source_count} - 1")
+set(MULTIWFN_SOURCES ${MULTIWFN_GRAPHICS_SOURCES})
+foreach(source_index RANGE ${last_source_index})
+  string(JSON source GET "${upstream_metadata}" build_sources ${source_index})
+  list(APPEND MULTIWFN_SOURCES "${MULTIWFN_SOURCE_DIR}/${source}")
+endforeach()
+list(APPEND MULTIWFN_SOURCES "${MULTIWFN_2F2_C_SOURCE}")
 
 add_executable(${MULTIWFN_TARGET} ${MULTIWFN_SOURCES})
 
@@ -321,9 +273,6 @@ if(WIN32)
 endif()
 
 if(MULTIWFN_BUILD_GUI)
-  target_include_directories(${MULTIWFN_TARGET} PRIVATE
-    "${MULTIWFN_SOURCE_DIR}/libreta_hybrid"
-  )
   target_link_libraries(${MULTIWFN_TARGET} PRIVATE
     "${MULTIWFN_DISLIN_LIBRARY}"
   )
@@ -339,7 +288,6 @@ endif()
 if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
   set_source_files_properties(
     "${MULTIWFN_SOURCE_DIR}/O1.f90"
-    "${MULTIWFN_SOURCE_DIR}/libreta_hybrid/blockhrr_012345.f90"
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O1>"
   )
   if(MULTIWFN_GNU_HOT_OPT_LEVEL)
