@@ -1,8 +1,8 @@
 {
   "source_url": "http://sobereva.com/multiwfn/misc/Multiwfn_latest_src_Linux.zip",
-  "source_version": "2026.12.7",
-  "archive_size_bytes": 2683635,
-  "download_sha256": "e405b20b45ea48cd943e0bd03dcac45ed08ebc97dd1748e6175eafeefc66317b",
+  "source_version": "2026.12.8",
+  "archive_size_bytes": 2735983,
+  "download_sha256": "06f161a50443da2bc6d26719e627a3c951aeb359db15b42c17a53a41bb5145de",
   "build_sources": [
     "define.f90",
     "util.f90",
