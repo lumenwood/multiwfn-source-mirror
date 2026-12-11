@@ -1,8 +1,8 @@
 {
   "source_url": "http://sobereva.com/multiwfn/misc/Multiwfn_latest_src_Linux.zip",
-  "source_version": "2026.12.8",
-  "archive_size_bytes": 2735983,
-  "download_sha256": "06f161a50443da2bc6d26719e627a3c951aeb359db15b42c17a53a41bb5145de",
+  "source_version": "2026.12.11",
+  "archive_size_bytes": 2794581,
+  "download_sha256": "723a4db3dc845364e76adcecf27d5e2d08f26dedcf9b0d95e9ccf6d0cbb39e27",
   "build_sources": [
     "define.f90",
     "util.f90",
@@ -27,6 +27,7 @@
     "population.f90",
     "population_ESP.f90",
     "population_geom.f90",
+    "SCF.f90",
     "ext/frj.f90",
     "orbcomp.f90",
     "bondorder.f90",
