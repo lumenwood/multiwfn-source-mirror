@@ -6,8 +6,8 @@ test "$(sw_vers -productVersion | cut -d. -f1)" = 15
 
 macports_version=2.12.7
 installer_sha256=87b2e87ed7adc4aca947b42eb7ff991614cc0edfccb486237f2bbc75f28aae63
-ports_commit=1ec0f5eae9073740ad1c2974c9c03653736ffae9
-ports_sha256=c857f1860babda2cbfbd306256343cd5fcadec20fee467135ef65eb1064798c0
+ports_commit=14eafa38993ffe7f8b9b3cf595f21eaec40aef40
+ports_sha256=7b3a1fdd88ddfa4ecac470da13ae418a0c1c2ae4ee77420a17306f5d77af88cb
 # Runtime recipe closure for the pinned X11/Motif binaries. Keep this list in
 # sync with the ports snapshot; indexing unrelated ports costs several minutes.
 port_paths=(

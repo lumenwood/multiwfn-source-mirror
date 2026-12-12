@@ -15,10 +15,14 @@ jobs:
   no_gui:
     name: Build no-GUI packages
     uses: ./.github/workflows/build-nogui.yml
+    with:
+      combine_macos_arm64: true
 
   gui:
     name: Build GUI packages
     uses: ./.github/workflows/build-gui.yml
+    with:
+      combine_macos_arm64: true
 
   release:
     name: Validate packages and publish release

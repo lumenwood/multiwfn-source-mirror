@@ -1,0 +1,72 @@
+name: Build macOS noGUI
+description: Build, test and upload the noGUI package using the configured macOS toolchain
+inputs:
+  architecture:
+    description: Target architecture verified by lipo
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7.0.0
+      with:
+        python-version: "3.x"
+
+    - name: Configure
+      shell: bash
+      run: |
+        cmake -S . -B build-nogui \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_Fortran_COMPILER="$FC" \
+          -DBLA_VENDOR=Apple \
+          -DMULTIWFN_WITH_FD=ON \
+          -DMULTIWFN_GNU_HOT_OPT_LEVEL=O3
+
+    - name: Build
+      shell: bash
+      run: cmake --build build-nogui --parallel
+
+    - name: Verify executable architecture
+      env:
+        EXPECTED_ARCH: ${{ inputs.architecture }}
+      shell: bash
+      run: test "$(lipo -archs build-nogui/Multiwfn_noGUI)" = "$EXPECTED_ARCH"
+
+    - name: Test
+      shell: bash
+      run: ctest --test-dir build-nogui --output-on-failure
+
+    - name: Install package and bundle Homebrew libraries
+      shell: bash
+      run: |
+        set -euo pipefail
+        cmake --install build-nogui --prefix package-nogui
+        bash scripts/bundle_macos_libraries.sh package-nogui/Multiwfn_noGUI \
+          "$GCC_ROOT" \
+          "$(brew --prefix flint)" \
+          "$(brew --prefix gmp)" \
+          "$(brew --prefix mpfr)"
+
+    - name: Test installed package
+      shell: bash
+      run: |
+        test_python="$(command -v python3)"
+        env -i \
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+          HOME="$HOME" \
+          "$test_python" tests/run_nogui_tests.py \
+          "$(pwd)/package-nogui/Multiwfn_noGUI" \
+          --settings "$(pwd)/package-nogui/settings.ini"
+
+    - name: Archive package
+      env:
+        ARCH: ${{ inputs.architecture }}
+      shell: bash
+      run: tar -C package-nogui -czf "Multiwfn_noGUI-macos-$ARCH.tar.gz" .
+
+    - name: Upload package
+      uses: actions/upload-artifact@v7.0.1
+      with:
+        name: Multiwfn_noGUI-macos-${{ inputs.architecture }}
+        path: Multiwfn_noGUI-macos-${{ inputs.architecture }}.tar.gz
+        if-no-files-found: error

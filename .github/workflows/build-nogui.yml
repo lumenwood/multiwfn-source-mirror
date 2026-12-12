@@ -5,6 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      combine_macos_arm64:
+        description: Build both macOS arm64 packages in the GUI job
+        type: boolean
+        default: false
 
 concurrency:
   group: build-nogui-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
@@ -231,25 +236,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            architecture: arm64
-            gcc_formula: gcc
-            gcc_major: latest
-          - runner: macos-15-intel
-            architecture: x86_64
-            gcc_formula: gcc@15
-            gcc_major: "15"
-    runs-on: ${{ matrix.runner }}
+        # The GUI job builds both arm64 packages when both workflows run together.
+        architecture: >-
+          ${{ fromJSON((inputs.combine_macos_arm64 || github.event_name == 'push' || github.event_name == 'pull_request')
+              && '["x86_64"]' || '["arm64","x86_64"]') }}
+    runs-on: ${{ matrix.architecture == 'arm64' && 'macos-15' || 'macos-15-intel' }}
     timeout-minutes: 35
     steps:
       - name: Check out the repository
         uses: actions/checkout@v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@v7.0.0
-        with:
-          python-version: "3.x"
 
       - name: Cache Homebrew downloads
         uses: actions/cache@v6.1.0
@@ -264,76 +259,12 @@ jobs:
           HOMEBREW_CACHE: ${{ runner.temp }}/homebrew-cache
         run: |
           brew install flint
-          gcc_formula='${{ matrix.gcc_formula }}'
-          gcc_major='${{ matrix.gcc_major }}'
-          if [[ "$gcc_major" == latest ]]; then
-            brew install "$gcc_formula"
-            gcc_major="$(brew list --versions "$gcc_formula" | awk '{print $2}' | cut -d. -f1)"
-          fi
-          gcc_prefix="$(brew --prefix "$gcc_formula")"
-          fortran_compiler="$gcc_prefix/bin/gfortran-$gcc_major"
-          test -x "$fortran_compiler"
-          runtime_library="$("$gcc_prefix/bin/gcc-$gcc_major" -print-file-name=libemutls_w.a)"
-          test -f "$runtime_library"
-          runtime_library_directory="$(dirname "$runtime_library")"
-          {
-            echo "FC=$fortran_compiler"
-            echo "GCC_ROOT=$gcc_prefix"
-            echo "LIBRARY_PATH=$runtime_library_directory:$gcc_prefix/lib/gcc/$gcc_major:$gcc_prefix/lib"
-            echo "PKG_CONFIG_PATH=$(brew --prefix flint)/lib/pkgconfig:$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix mpfr)/lib/pkgconfig"
-            if [[ '${{ matrix.architecture }}' == x86_64 ]]; then
-              runtime_library_path="$gcc_prefix/lib/gcc/$gcc_major:$gcc_prefix/lib"
-              echo "DYLD_LIBRARY_PATH=$runtime_library_path"
-            fi
-          } >> "$GITHUB_ENV"
+          bash scripts/setup_macos_compilers.sh
 
-      - name: Configure
-        run: |
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_Fortran_COMPILER="$FC" \
-            -DBLA_VENDOR=Apple \
-            -DMULTIWFN_WITH_FD=ON \
-            -DMULTIWFN_GNU_HOT_OPT_LEVEL=O3
-
-      - name: Build
-        run: cmake --build build --parallel
-
-      - name: Verify executable architecture
-        run: test "$(lipo -archs build/Multiwfn_noGUI)" = "${{ matrix.architecture }}"
-
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
-      - name: Install package and bundle Homebrew libraries
-        run: |
-          set -euo pipefail
-          cmake --install build --prefix package
-          bash scripts/bundle_macos_libraries.sh package/Multiwfn_noGUI \
-            "$GCC_ROOT" \
-            "$(brew --prefix flint)" \
-            "$(brew --prefix gmp)" \
-            "$(brew --prefix mpfr)"
-
-      - name: Test installed package
-        run: |
-          test_python="$(command -v python3)"
-          env -i \
-            PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
-            HOME="$HOME" \
-            "$test_python" tests/run_nogui_tests.py \
-            "$(pwd)/package/Multiwfn_noGUI" \
-            --settings "$(pwd)/package/settings.ini"
-
-      - name: Archive package
-        run: tar -C package -czf "Multiwfn_noGUI-macos-${{ matrix.architecture }}.tar.gz" .
-
-      - name: Upload package
-        uses: actions/upload-artifact@v7.0.1
+      - name: Build, test and upload macOS noGUI
+        uses: ./.github/actions/build-macos-nogui
         with:
-          name: Multiwfn_noGUI-macos-${{ matrix.architecture }}
-          path: Multiwfn_noGUI-macos-${{ matrix.architecture }}.tar.gz
-          if-no-files-found: error
+          architecture: ${{ matrix.architecture }}
 
   windows:
     name: Windows x86_64

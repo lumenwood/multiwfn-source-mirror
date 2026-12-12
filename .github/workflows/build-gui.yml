@@ -5,6 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      combine_macos_arm64:
+        description: Build both macOS arm64 packages in the GUI job
+        type: boolean
+        default: false
 
 concurrency:
   group: build-gui-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
@@ -284,7 +289,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macOS GUI (${{ matrix.architecture }})
+    name: macOS ${{ matrix.include_nogui && 'GUI + noGUI' || 'GUI' }} (${{ matrix.architecture }})
     strategy:
       fail-fast: false
       matrix:
@@ -292,13 +297,11 @@ jobs:
           - runner: macos-15
             architecture: arm64
             dislin_architecture: arm
-            gcc_formula: gcc
-            gcc_major: latest
+            include_nogui: ${{ inputs.combine_macos_arm64 || github.event_name == 'push' || github.event_name == 'pull_request' }}
           - runner: macos-15-intel
             architecture: x86_64
             dislin_architecture: intel
-            gcc_formula: gcc@15
-            gcc_major: "15"
+            include_nogui: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -363,29 +366,13 @@ jobs:
               echo "GUI_PKG_CONFIG=$(brew --prefix pkgconf)/bin/pkg-config"
             } >> "$GITHUB_ENV"
           fi
-          gcc_formula='${{ matrix.gcc_formula }}'
-          gcc_major='${{ matrix.gcc_major }}'
-          if [[ "$gcc_major" == latest ]]; then
-            brew install "$gcc_formula"
-            gcc_major="$(brew list --versions "$gcc_formula" | awk '{print $2}' | cut -d. -f1)"
-          fi
-          gcc_prefix="$(brew --prefix "$gcc_formula")"
-          test -x "$gcc_prefix/bin/gcc-$gcc_major"
-          test -x "$gcc_prefix/bin/gfortran-$gcc_major"
-          runtime_library="$("$gcc_prefix/bin/gcc-$gcc_major" -print-file-name=libemutls_w.a)"
-          test -f "$runtime_library"
-          runtime_library_directory="$(dirname "$runtime_library")"
-          {
-            echo "GCC_ROOT=$gcc_prefix"
-            echo "CC=$gcc_prefix/bin/gcc-$gcc_major"
-            echo "FC=$gcc_prefix/bin/gfortran-$gcc_major"
-            echo "LIBRARY_PATH=$runtime_library_directory:$gcc_prefix/lib/gcc/$gcc_major:$gcc_prefix/lib"
-            echo "PKG_CONFIG_PATH=$(brew --prefix flint)/lib/pkgconfig:$(brew --prefix gmp)/lib/pkgconfig:$(brew --prefix mpfr)/lib/pkgconfig"
-            if [[ '${{ matrix.architecture }}' == x86_64 ]]; then
-              runtime_library_path="$gcc_prefix/lib/gcc/$gcc_major:$gcc_prefix/lib"
-              echo "DYLD_LIBRARY_PATH=$runtime_library_path"
-            fi
-          } >> "$GITHUB_ENV"
+          bash scripts/setup_macos_compilers.sh
+
+      - name: Build, test and upload macOS arm64 noGUI
+        if: matrix.include_nogui
+        uses: ./.github/actions/build-macos-nogui
+        with:
+          architecture: ${{ matrix.architecture }}
 
       - name: Download and install DISLIN
         run: |
@@ -410,7 +397,7 @@ jobs:
         run: |
           cmake -S . -B build-gui -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER="$CC" \
+            -DCMAKE_C_COMPILER="$GUI_CC" \
             -DCMAKE_Fortran_COMPILER="$FC" \
             -DCMAKE_PREFIX_PATH="$GUI_CMAKE_PREFIX_PATH" \
             -DPKG_CONFIG_EXECUTABLE="$GUI_PKG_CONFIG" \
