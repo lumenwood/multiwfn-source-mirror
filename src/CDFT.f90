@@ -1122,7 +1122,7 @@ end subroutine
 
     
 !!---------- Calculate dual delocalization descriptor (DDD) of Samir Kenouche
-!Only closed-shell case is supported
+!Closed-shell (wfntype==0) and open-shell single-determinant (wfntype==1,2) cases are supported
 subroutine dual_delocalization_descriptor
 use defvar
 use util
@@ -1135,10 +1135,14 @@ write(*,*)
 call menutitle("Calculate dual delocalization descriptor (DDD)",10,1)
 write(*,*) "Reference: Samir Kenouche, Phys. Chem. Chem. Phys., 28, 19133 (2026)"
 write(*,*)
-if (wfntype==1.or.wfntype==2.or.wfntype==4) then
-    write(*,*) "Error: Only closed-shell case is supported but this is an open-shell system"
+if (wfntype==1.or.wfntype==2) then
+    call dual_delocalization_descriptor_opsh
+    return
+else if (wfntype/=0) then
+    write(*,*) "Error: Only single-determinant wavefunctions (R, U, RO) are supported!"
     write(*,*) "Press ENTER button to return"
     read(*,*)
+    return
 end if
 
 write(*,*) "Choose how to generate atomic overlap matrix (AOM)"
@@ -1258,6 +1262,369 @@ do while(.true.)
     write(*,"(' f(2):',f12.6)") delta_pos-delta_neg
 end do
 end subroutine
+
+
+!!---------- Calculate spin-resolved dual delocalization descriptor (DDD) for open-shell systems (U and RO)
+subroutine dual_delocalization_descriptor_opsh
+use defvar
+use util
+use basinintmod
+implicit real*8 (a-h,o-z)
+integer maplist(ncenter)
+logical ldegen
+character c80tmp*80,c200tmp*200
+
+if (wfntype==1) then
+    write(*,"(a)") " Note: Spin-resolved open-shell formulation (unrestricted wavefunction) is used"
+else if (wfntype==2) then
+    write(*,"(a)") " Note: Spin-resolved open-shell formulation (restricted open-shell wavefunction) is used"
+end if
+write(*,*)
+
+call getHOMOidx !Get alpha HOMO index (idxHOMO) and beta HOMO index (idxHOMOb)
+if (wfntype==1) then !Unrestricted
+    iendalpha=0
+    do imo=nmo,1,-1
+        if (MOtype(imo)==1) then
+            iendalpha=imo
+            exit
+        end if
+    end do
+    nmo_a=iendalpha
+    nmo_b=nmo-iendalpha
+    idxHOMOa=idxHOMO
+    idxLUMOa=idxHOMOa+1
+    if (nint(nbelec)==0 .or. nmo_b==0 .or. idxHOMOb<=iendalpha) then
+        idxHOMOb_loc=0
+        idxLUMOb_loc=1
+        idxLUMOb=iendalpha+1
+    else
+        idxHOMOb_loc=idxHOMOb-iendalpha
+        idxLUMOb=idxHOMOb+1
+        idxLUMOb_loc=idxHOMOb_loc+1
+    end if
+else !wfntype==2 (Restricted open-shell)
+    iendalpha=0
+    nmo_a=nmo
+    nmo_b=nmo
+    idxHOMOa=idxHOMO
+    idxLUMOa=idxHOMOa+1
+    if (nint(nbelec)==0 .or. idxHOMOb<=0) then
+        idxHOMOb_loc=0
+        idxLUMOb_loc=1
+        idxLUMOb=1
+    else
+        idxHOMOb_loc=idxHOMOb
+        idxLUMOb=idxHOMOb+1
+        idxLUMOb_loc=idxLUMOb
+    end if
+end if
+
+if (idxHOMOa<1 .or. idxLUMOa>nmo_a .or. (idxHOMOb_loc>0 .and. idxLUMOb_loc>nmo_b)) then
+    write(*,"(a)") " Error: Virtual orbitals (alpha/beta LUMO) are missing in the current wavefunction!"
+    write(*,"(a)") " Please use a wavefunction file containing virtual orbitals (e.g. .fch, .molden, .mwfn)."
+    write(*,*) "Press ENTER button to return"
+    read(*,*)
+    return
+end if
+
+write(*,*) "Choose how to generate atomic overlap matrix (AOM)"
+write(*,*) "0 Exit"
+write(*,*) "1 Calculate AOM via AIM partition"
+write(*,*) "2 Calculate AOM via Hirshfeld partition"
+write(*,*) "3 Load AOM from a .txt file that exported by Multiwfn"
+read(*,*) iAOM
+
+if (iAOM==0) then
+    return
+else if (iAOM==1) then
+    call generatebasin_wrapper(2,3) !Generate AIM basins
+    if (allocated(cubmat)) deallocate(cubmat)
+    write(*,*)
+    write(*,*) "Generating atomic overlap matrix (AOM)..."
+    ispecialold=ispecial
+    ispecial=3 !Make genBOM consider all MOs
+    call genBOM(3)
+    ispecial=ispecialold
+    !Convert BOM to AOM
+    if (allocated(AOM)) deallocate(AOM)
+    if (allocated(AOMb)) deallocate(AOMb)
+    nmatsizea=size(BOM,1)
+    allocate(AOM(nmatsizea,nmatsizea,ncenter))
+    call atmidx2attidx(maplist,1,6)
+    do iatm=1,ncenter
+        AOM(:,:,iatm)=BOM(:,:,maplist(iatm))
+    end do
+    deallocate(BOM)
+    nmatsizeb=0
+    if (wfntype==1 .and. allocated(BOMb)) then
+        nmatsizeb=size(BOMb,1)
+        if (nmatsizeb>0) then
+            allocate(AOMb(nmatsizeb,nmatsizeb,ncenter))
+            do iatm=1,ncenter
+                AOMb(:,:,iatm)=BOMb(:,:,maplist(iatm))
+            end do
+        end if
+        deallocate(BOMb)
+    end if
+else if (iAOM==2) then
+    if (allocated(AOM)) deallocate(AOM)
+    if (allocated(AOMb)) deallocate(AOMb)
+    ispecialold=ispecial
+    ispecial=3 !Make AOM contain all MOs
+    call fuzzyana(3)
+    ispecial=ispecialold
+    nmatsizea=size(AOM,1)
+    if (wfntype==1 .and. allocated(AOMb)) then
+        nmatsizeb=size(AOMb,1)
+    else
+        nmatsizeb=0
+    end if
+else if (iAOM==3) then
+    if (wfntype==1) then
+        write(*,*) "Input actual dimension of alpha and beta AOMs, e.g. 168,168"
+        write(*,"(a)") " If inputting only one number, alpha and beta AOMs are assumed to have the same dimension"
+        write(*,"(a)") " If pressing ENTER button directly, the numbers of alpha and beta orbitals will be used"
+        read(*,"(a)") c80tmp
+        if (c80tmp==" ") then
+            nmatsizea=nmo_a
+            nmatsizeb=nmo_b
+        else if (index(c80tmp,',')/=0 .or. index(trim(adjustl(c80tmp)),' ')/=0) then
+            read(c80tmp,*) nmatsizea,nmatsizeb
+        else
+            read(c80tmp,*) nmatsizea
+            nmatsizeb=nmatsizea
+        end if
+    else !wfntype==2 (RO)
+        write(*,*) "Input actual dimension of the AOM, e.g. 168"
+        write(*,"(a)") " If pressing ENTER button directly, total number of orbitals of present wavefunction is used"
+        read(*,"(a)") c80tmp
+        if (c80tmp==" ") then
+            nmatsizea=nmo
+        else
+            read(c80tmp,*) nmatsizea
+        end if
+        nmatsizeb=0
+    end if
+    write(*,*) "Input path of the .txt file containing AOM of all atoms in this system"
+    write(*,*) "e.g. D:\Besiktas\AOM.txt"
+    do while(.true.)
+        read(*,"(a)") c200tmp
+        inquire(file=c200tmp,exist=alive)
+        if (alive) exit
+        write(*,*) "Cannot find the file, input again!"
+    end do
+    if (allocated(AOM)) deallocate(AOM)
+    if (allocated(AOMb)) deallocate(AOMb)
+    allocate(AOM(nmatsizea,nmatsizea,ncenter))
+    if (wfntype==1 .and. nmatsizeb>0) allocate(AOMb(nmatsizeb,nmatsizeb,ncenter))
+    write(*,*) "Loading AOM..."
+    open(10,file=c200tmp,status="old")
+    do iatm=1,ncenter
+        call readmatgau(10,AOM(:,:,iatm),1,"f14.8",6,5,iostat=ierr)
+        if (ierr/=0) then
+            write(*,"(' Error: Failed to read AOM for atom',i6)") iatm
+            close(10)
+            deallocate(AOM)
+            if (allocated(AOMb)) deallocate(AOMb)
+            return
+        end if
+        if (wfntype==1 .and. nmatsizeb>0) then
+            call readmatgau(10,AOMb(:,:,iatm),1,"f14.8",6,5,iostat=ierr)
+            if (ierr/=0) then
+                write(*,"(' Error: Failed to read beta AOM for atom',i6)") iatm
+                close(10)
+                deallocate(AOM,AOMb)
+                return
+            end if
+        end if
+        read(10,*,iostat=ierr)
+    end do
+    close(10)
+    write(*,*) "Loading finished!"
+else
+    write(*,*) "Error: Invalid selection!"
+    return
+end if
+
+if (idxLUMOa>nmatsizea) then
+    write(*,"(a)") " Error: Alpha LUMO index exceeds AOM dimension! Ensure all orbitals (ispecial=3) were included."
+    if (allocated(AOM)) deallocate(AOM)
+    if (allocated(AOMb)) deallocate(AOMb)
+    return
+end if
+if (wfntype==1 .and. idxHOMOb_loc>0 .and. idxLUMOb_loc>nmatsizeb) then
+    write(*,"(a)") " Error: Beta LUMO index exceeds beta AOM dimension! Ensure all orbitals (ispecial=3) were included."
+    if (allocated(AOM)) deallocate(AOM)
+    if (allocated(AOMb)) deallocate(AOMb)
+    return
+end if
+
+if (wfntype==1) then
+    write(*,"(/,' Alpha HOMO index:',i6,'    Alpha LUMO index:',i6)") idxHOMOa,idxLUMOa
+    if (idxHOMOb_loc>0) then
+        write(*,"(' Beta  HOMO index:',i6,' (',i6,')    Beta  LUMO index:',i6,' (',i6,')')") &
+            idxHOMOb,idxHOMOb_loc,idxLUMOb,idxLUMOb_loc
+    else
+        write(*,"(' Beta  HOMO index:  None    Beta  LUMO index:',i6,' (',i6,')')") idxLUMOb,idxLUMOb_loc
+    end if
+else !wfntype==2 (RO)
+    write(*,"(/,' Alpha HOMO index (SOMO):',i6,'    Alpha LUMO index:',i6)") idxHOMOa,idxLUMOa
+    if (idxHOMOb_loc>0) then
+        write(*,"(' Beta  HOMO index:       ',i6,'    Beta  LUMO index:',i6)") idxHOMOb_loc,idxLUMOb_loc
+    else
+        write(*,"(' Beta  HOMO index:        None    Beta  LUMO index:',i6)") idxLUMOb_loc
+    end if
+end if
+
+nLUMOa=1
+nHOMOa=1
+nLUMOb=1
+nHOMOb=1
+ldegen=.false.
+if (any(MOene/=0D0)) then
+    if (idxHOMOa>1) then
+        if (nint(MOocc(idxHOMOa-1))==nint(MOocc(idxHOMOa)) .and. &
+            abs(MOene(idxHOMOa)-MOene(idxHOMOa-1))*au2eV<0.01D0) ldegen=.true.
+    end if
+    if (idxLUMOa<nmo_a) then
+        if (nint(MOocc(idxLUMOa+1))==nint(MOocc(idxLUMOa)) .and. &
+            abs(MOene(idxLUMOa+1)-MOene(idxLUMOa))*au2eV<0.01D0) ldegen=.true.
+    end if
+    if (idxHOMOb_loc>1) then
+        if (nint(MOocc(idxHOMOb-1))==nint(MOocc(idxHOMOb)) .and. &
+            abs(MOene(idxHOMOb)-MOene(idxHOMOb-1))*au2eV<0.01D0) ldegen=.true.
+    end if
+    if (idxHOMOb_loc>0 .and. idxLUMOb_loc<nmo_b) then
+        if (nint(MOocc(idxLUMOb+1))==nint(MOocc(idxLUMOb)) .and. &
+            abs(MOene(idxLUMOb+1)-MOene(idxLUMOb))*au2eV<0.01D0) ldegen=.true.
+    end if
+end if
+if (ldegen) then
+    write(*,*)
+    write(*,*) "Frontier molecular orbitals are likely degenerated, please set degeneracy"
+    call setFMOdegen_opsh(nLUMOa,nLUMOb,nHOMOa,nHOMOb)
+    nmax=nmatsizea-idxLUMOa+1
+    if (nLUMOa<1 .or. nLUMOa>nmax) then
+        write(*,"(' Error: Invalid alpha LUMO degeneracy, reset to 1 (valid range: 1 to',i6,')')") nmax
+        nLUMOa=1
+    end if
+    if (nHOMOa<1 .or. nHOMOa>idxHOMOa) then
+        write(*,"(' Error: Invalid alpha HOMO degeneracy, reset to 1 (valid range: 1 to',i6,')')") idxHOMOa
+        nHOMOa=1
+    end if
+    if (idxHOMOb_loc>0) then
+        if (wfntype==1) then
+            nmax=nmatsizeb-idxLUMOb_loc+1
+        else
+            nmax=nmatsizea-idxLUMOb_loc+1
+        end if
+        if (nLUMOb<1 .or. nLUMOb>nmax) then
+            write(*,"(' Error: Invalid beta LUMO degeneracy, reset to 1 (valid range: 1 to',i6,')')") nmax
+            nLUMOb=1
+        end if
+        if (nHOMOb<1 .or. nHOMOb>idxHOMOb_loc) then
+            write(*,"(' Error: Invalid beta HOMO degeneracy, reset to 1 (valid range: 1 to',i6,')')") idxHOMOb_loc
+            nHOMOb=1
+        end if
+    end if
+end if
+
+do while(.true.)
+    write(*,*)
+    write(*,*) "Input indices of two atoms in a bond, e.g. 3,5"
+    write(*,*) "Input ""q"" can return"
+    read(*,"(a)") c80tmp
+    if (index(c80tmp,'q')/=0 .or. index(c80tmp,'Q')/=0) then
+        if (allocated(AOM)) deallocate(AOM)
+        if (allocated(AOMb)) deallocate(AOMb)
+        return
+    else
+        read(c80tmp,*,iostat=ierr) iatm,jatm
+        if (ierr/=0 .or. iatm<1 .or. iatm>ncenter .or. jatm<1 .or. jatm>ncenter) then
+            write(*,*) "Error: Invalid atom indices!"
+            cycle
+        end if
+    end if
+
+    !Alpha spin channel (Eqs. 16 and 17 of spin-resolved DDD)
+    f1_neg_a=0D0
+    f1_pos_a=0D0
+    self_neg_a=0D0
+    self_pos_a=0D0
+    do iHOMO=idxHOMOa,idxHOMOa-nHOMOa+1,-1
+        do iorb=1,idxHOMOa-nHOMOa
+            f1_neg_a=f1_neg_a + 4D0*AOM(iHOMO,iorb,iatm)*AOM(iHOMO,iorb,jatm)
+        end do
+        self_neg_a=self_neg_a + 2D0*AOM(iHOMO,iHOMO,iatm)*AOM(iHOMO,iHOMO,jatm)
+    end do
+    f1_neg_a=f1_neg_a/nHOMOa
+    self_neg_a=self_neg_a/nHOMOa
+
+    do iLUMO=idxLUMOa,idxLUMOa+nLUMOa-1
+        do iorb=1,idxHOMOa
+            f1_pos_a=f1_pos_a + 4D0*AOM(iLUMO,iorb,iatm)*AOM(iLUMO,iorb,jatm)
+        end do
+        self_pos_a=self_pos_a + 2D0*AOM(iLUMO,iLUMO,iatm)*AOM(iLUMO,iLUMO,jatm)
+    end do
+    f1_pos_a=f1_pos_a/nLUMOa
+    self_pos_a=self_pos_a/nLUMOa
+
+    f1_a=f1_pos_a - f1_neg_a
+    f2_a=(f1_pos_a + self_pos_a) - (f1_neg_a + self_neg_a)
+
+    !Beta spin channel (Eqs. 16 and 17 of spin-resolved DDD)
+    if (idxHOMOb_loc>0) then
+        f1_neg_b=0D0
+        f1_pos_b=0D0
+        self_neg_b=0D0
+        self_pos_b=0D0
+        if (wfntype==1) then !Unrestricted: use AOMb
+            do iHOMO=idxHOMOb_loc,idxHOMOb_loc-nHOMOb+1,-1
+                do iorb=1,idxHOMOb_loc-nHOMOb
+                    f1_neg_b=f1_neg_b + 4D0*AOMb(iHOMO,iorb,iatm)*AOMb(iHOMO,iorb,jatm)
+                end do
+                self_neg_b=self_neg_b + 2D0*AOMb(iHOMO,iHOMO,iatm)*AOMb(iHOMO,iHOMO,jatm)
+            end do
+            do iLUMO=idxLUMOb_loc,idxLUMOb_loc+nLUMOb-1
+                do iorb=1,idxHOMOb_loc
+                    f1_pos_b=f1_pos_b + 4D0*AOMb(iLUMO,iorb,iatm)*AOMb(iLUMO,iorb,jatm)
+                end do
+                self_pos_b=self_pos_b + 2D0*AOMb(iLUMO,iLUMO,iatm)*AOMb(iLUMO,iLUMO,jatm)
+            end do
+        else !wfntype==2 (Restricted open-shell): use shared spatial AOM
+            do iHOMO=idxHOMOb_loc,idxHOMOb_loc-nHOMOb+1,-1
+                do iorb=1,idxHOMOb_loc-nHOMOb
+                    f1_neg_b=f1_neg_b + 4D0*AOM(iHOMO,iorb,iatm)*AOM(iHOMO,iorb,jatm)
+                end do
+                self_neg_b=self_neg_b + 2D0*AOM(iHOMO,iHOMO,iatm)*AOM(iHOMO,iHOMO,jatm)
+            end do
+            do iLUMO=idxLUMOb_loc,idxLUMOb_loc+nLUMOb-1
+                do iorb=1,idxHOMOb_loc
+                    f1_pos_b=f1_pos_b + 4D0*AOM(iLUMO,iorb,iatm)*AOM(iLUMO,iorb,jatm)
+                end do
+                self_pos_b=self_pos_b + 2D0*AOM(iLUMO,iLUMO,iatm)*AOM(iLUMO,iLUMO,jatm)
+            end do
+        end if
+        f1_neg_b=f1_neg_b/nHOMOb
+        self_neg_b=self_neg_b/nHOMOb
+        f1_pos_b=f1_pos_b/nLUMOb
+        self_pos_b=self_pos_b/nLUMOb
+
+        f1_b=f1_pos_b - f1_neg_b
+        f2_b=(f1_pos_b + self_pos_b) - (f1_neg_b + self_neg_b)
+    end if
+
+    write(*,"(' Result of',i5,'(',a,')   --',i5,'(',a,')')") iatm,a(iatm)%name,jatm,a(jatm)%name
+    write(*,"(' f(1)_alpha:',f12.6,'    f(2)_alpha:',f12.6)") f1_a,f2_a
+    if (idxHOMOb_loc>0) then
+        write(*,"(' f(1)_beta: ',f12.6,'    f(2)_beta: ',f12.6)") f1_b,f2_b
+    else
+        write(*,*) "f(1)_beta and f(2)_beta: N/A (no occupied beta orbital)"
+    end if
+end do
+end subroutine
+
 
 
 
@@ -1393,7 +1760,7 @@ end subroutine
 
 
 
-!!-------- Interface for setting up degeneracy of LUMO and HOMO for spin-polarized open-shell case (Martinez Araya's formalism)
+!!-------- Interface for setting up degeneracy of LUMO and HOMO for open-shell case (U and RO)
 !Extended and simplified from subroutine setFMOdegen
 subroutine setFMOdegen_opsh(npa,npb,nqa,nqb)
 use defvar
@@ -1402,22 +1769,45 @@ integer npa,npb,nqa,nqb
 character c10tmp*10
 
 call getHOMOidx
-idxLUMO=idxHOMO+1 !Alpha HOMO
-idxLUMOb=idxHOMOb+1 !Beta HOMO
+idxLUMO=idxHOMO+1 !Alpha LUMO
+idxLUMOb=idxHOMOb+1 !Beta LUMO
+
+if (wfntype==1) then !Unrestricted
+    iendalpha=0
+    do imo=nmo,1,-1
+        if (MOtype(imo)==1) then
+            iendalpha=imo
+            exit
+        end if
+    end do
+    if (iendalpha==0) iendalpha=nbasis
+    iamax=iendalpha
+    ibmin=iendalpha+1
+else !wfntype==2 (Restricted open-shell)
+    iamax=nmo
+    ibmin=1
+end if
 
 !alpha part
-nshow=min(nbasis,idxLUMO+9)-idxLUMO+1
+nshow=min(iamax,idxLUMO+9)-idxLUMO+1
 write(*,*) "*** Now set degeneracy of frontier MOs of alpha spin ***"
 write(*,"(/,i3,a)") nshow," lowest unoccupied alpha orbitals:"
 write(*,*) "E_diff denotes difference of the orbital energy w.r.t. LUMO(alpha)"
-nsugg=0
-do imo=min(nbasis,idxLUMO+9),idxLUMO,-1
+do imo=min(iamax,idxLUMO+9),idxLUMO,-1
     if (imo==idxLUMO) then
         write(*,"(' Orbital',i6,' (alpha_LUMO  )   E:',f10.3,' eV')") imo,MOene(imo)*au2eV
     else
-        write(*,"(' Orbital',i6,' (alpha_LUMO+',i1,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") imo,imo-idxLUMO,MOene(imo)*au2eV,(MOene(imo)-MOene(idxLUMO))*au2eV
+        write(*,"(' Orbital',i6,' (alpha_LUMO+',i1,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") &
+            imo,imo-idxLUMO,MOene(imo)*au2eV,(MOene(imo)-MOene(idxLUMO))*au2eV
     end if
-    if ( (MOene(imo)-MOene(idxLUMO))*au2eV<0.01D0 ) nsugg=nsugg+1
+end do
+nsugg=1
+do imo=idxLUMO+1,min(iamax,idxLUMO+9)
+    if (nint(MOocc(imo))==nint(MOocc(idxLUMO)) .and. abs(MOene(imo)-MOene(idxLUMO))*au2eV<0.01D0) then
+        nsugg=nsugg+1
+    else
+        exit
+    end if
 end do
 write(*,*)
 write(*,*) "Please input degeneracy of LUMO(alpha), e.g. 3"
@@ -1432,14 +1822,21 @@ end if
 nshow=idxHOMO-max(1,idxHOMO-9)+1
 write(*,"(/,i3,a)") nshow," highest occupied alpha orbitals:"
 write(*,*) "E_diff denotes difference of the orbital energy w.r.t. HOMO(alpha)"
-nsugg=0
 do imo=idxHOMO,max(1,idxHOMO-9),-1
     if (imo==idxHOMO) then
         write(*,"(' Orbital',i6,' (alpha_HOMO  )   E:',f10.3,' eV')") imo,MOene(imo)*au2eV
     else
-        write(*,"(' Orbital',i6,' (alpha_HOMO',i2,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") imo,imo-idxHOMO,MOene(imo)*au2eV,(MOene(imo)-MOene(idxHOMO))*au2eV
+        write(*,"(' Orbital',i6,' (alpha_HOMO',i2,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") &
+            imo,imo-idxHOMO,MOene(imo)*au2eV,(MOene(imo)-MOene(idxHOMO))*au2eV
     end if
-    if ( (MOene(idxHOMO)-MOene(imo))*au2eV<0.01D0 ) nsugg=nsugg+1
+end do
+nsugg=1
+do imo=idxHOMO-1,max(1,idxHOMO-9),-1
+    if (nint(MOocc(imo))==nint(MOocc(idxHOMO)) .and. abs(MOene(idxHOMO)-MOene(imo))*au2eV<0.01D0) then
+        nsugg=nsugg+1
+    else
+        exit
+    end if
 end do
 write(*,*)
 write(*,*) "Please input degeneracy of HOMO(alpha), e.g. 3"
@@ -1452,58 +1849,79 @@ else
 end if
 
 !beta part
-nshow=min(nmo,idxLUMOb+9)-idxLUMOb+1
-write(*,*)
-write(*,*) "*** Now set degeneracy of frontier MOs of beta spin ***"
-write(*,"(/,i3,a)") nshow," lowest unoccupied beta orbitals:"
-write(*,*) "E_diff denotes difference of the orbital energy w.r.t. LUMO(beta)"
-nsugg=0
-do imo=min(nmo,idxLUMOb+9),idxLUMOb,-1
-    if (imo==idxLUMOb) then
-        write(*,"(' Orbital',i6,' (beta_LUMO  )   E:',f10.3,' eV')") imo,MOene(imo)*au2eV
+if (nint(nbelec)>0 .and. idxHOMOb>=ibmin) then
+    nshow=min(nmo,idxLUMOb+9)-idxLUMOb+1
+    write(*,*)
+    write(*,*) "*** Now set degeneracy of frontier MOs of beta spin ***"
+    write(*,"(/,i3,a)") nshow," lowest unoccupied beta orbitals:"
+    write(*,*) "E_diff denotes difference of the orbital energy w.r.t. LUMO(beta)"
+    do imo=min(nmo,idxLUMOb+9),idxLUMOb,-1
+        if (imo==idxLUMOb) then
+            write(*,"(' Orbital',i6,' (beta_LUMO  )   E:',f10.3,' eV')") imo,MOene(imo)*au2eV
+        else
+            write(*,"(' Orbital',i6,' (beta_LUMO+',i1,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") &
+                imo,imo-idxLUMOb,MOene(imo)*au2eV,(MOene(imo)-MOene(idxLUMOb))*au2eV
+        end if
+    end do
+    nsugg=1
+    do imo=idxLUMOb+1,min(nmo,idxLUMOb+9)
+        if (nint(MOocc(imo))==nint(MOocc(idxLUMOb)) .and. abs(MOene(imo)-MOene(idxLUMOb))*au2eV<0.01D0) then
+            nsugg=nsugg+1
+        else
+            exit
+        end if
+    end do
+    write(*,*)
+    write(*,*) "Please input degeneracy of LUMO(beta), e.g. 3"
+    write(*,"(a,i2,a)") " If you press ENTER button directly, suggested value (",nsugg,") will be used"
+    read(*,"(a)") c10tmp
+    if (c10tmp==" ") then
+        npb=nsugg
     else
-        write(*,"(' Orbital',i6,' (beta_LUMO+',i1,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") imo,imo-idxLUMOb,MOene(imo)*au2eV,(MOene(imo)-MOene(idxLUMOb))*au2eV
+        read(c10tmp,*) npb
     end if
-    if ( (MOene(imo)-MOene(idxLUMOb))*au2eV<0.01D0 ) nsugg=nsugg+1
-end do
-write(*,*)
-write(*,*) "Please input degeneracy of LUMO(beta), e.g. 3"
-write(*,"(a,i2,a)") " If you press ENTER button directly, suggested value (",nsugg,") will be used"
-read(*,"(a)") c10tmp
-if (c10tmp==" ") then
-    npb=nsugg
-else
-    read(c10tmp,*) npb
-end if
 
-nshow=idxHOMOb-max(nbasis+1,idxHOMOb-9)+1
-write(*,"(/,i3,a)") nshow," highest occupied beta orbitals:"
-write(*,*) "E_diff denotes difference of the orbital energy w.r.t. HOMO(beta)"
-nsugg=0
-do imo=idxHOMOb,max(nbasis+1,idxHOMOb-9),-1
-    if (imo==idxHOMOb) then
-        write(*,"(' Orbital',i6,' (beta_HOMO  )   E:',f10.3,' eV')") imo,MOene(imo)*au2eV
+    nshow=idxHOMOb-max(ibmin,idxHOMOb-9)+1
+    write(*,"(/,i3,a)") nshow," highest occupied beta orbitals:"
+    write(*,*) "E_diff denotes difference of the orbital energy w.r.t. HOMO(beta)"
+    do imo=idxHOMOb,max(ibmin,idxHOMOb-9),-1
+        if (imo==idxHOMOb) then
+            write(*,"(' Orbital',i6,' (beta_HOMO  )   E:',f10.3,' eV')") imo,MOene(imo)*au2eV
+        else
+            write(*,"(' Orbital',i6,' (beta_HOMO',i2,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") &
+                imo,imo-idxHOMOb,MOene(imo)*au2eV,(MOene(imo)-MOene(idxHOMOb))*au2eV
+        end if
+    end do
+    nsugg=1
+    do imo=idxHOMOb-1,max(ibmin,idxHOMOb-9),-1
+        if (nint(MOocc(imo))==nint(MOocc(idxHOMOb)) .and. abs(MOene(idxHOMOb)-MOene(imo))*au2eV<0.01D0) then
+            nsugg=nsugg+1
+        else
+            exit
+        end if
+    end do
+    write(*,*)
+    write(*,*) "Please input degeneracy of HOMO(beta), e.g. 3"
+    write(*,"(a,i2,a)") " If you press ENTER button directly, suggested value (",nsugg,") will be used"
+    read(*,"(a)") c10tmp
+    if (c10tmp==" ") then
+        nqb=nsugg
     else
-        write(*,"(' Orbital',i6,' (beta_HOMO',i2,')   E:',f10.3,' eV  E_diff:',f10.3,' eV')") imo,imo-idxHOMOb,MOene(imo)*au2eV,(MOene(imo)-MOene(idxHOMOb))*au2eV
+        read(c10tmp,*) nqb
     end if
-    if ( (MOene(idxHOMOb)-MOene(imo))*au2eV<0.01D0 ) nsugg=nsugg+1
-end do
-write(*,*)
-write(*,*) "Please input degeneracy of HOMO(beta), e.g. 3"
-write(*,"(a,i2,a)") " If you press ENTER button directly, suggested value (",nsugg,") will be used"
-read(*,"(a)") c10tmp
-if (c10tmp==" ") then
-    nqb=nsugg
 else
-    read(c10tmp,*) nqb
+    npb=1
+    nqb=1
 end if
 
 write(*,*)
 write(*,*) "Summary:"
 write(*,"(a,i3)") " Degeneracy of LUMO(alpha):",npa
 write(*,"(a,i3)") " Degeneracy of HOMO(alpha):",nqa
-write(*,"(a,i3)") " Degeneracy of LUMO(beta): ",npb
-write(*,"(a,i3)") " Degeneracy of HOMO(beta): ",nqb
+if (nint(nbelec)>0 .and. idxHOMOb>=ibmin) then
+    write(*,"(a,i3)") " Degeneracy of LUMO(beta): ",npb
+    write(*,"(a,i3)") " Degeneracy of HOMO(beta): ",nqb
+end if
 end subroutine
 
 

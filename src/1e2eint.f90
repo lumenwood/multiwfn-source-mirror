@@ -6250,12 +6250,12 @@ do while (.true.)
         do while (.true.)
             write(*,*)
             write(*,*) "Input indices of two orbitals, e.g. 4,10"
-            write(*,*) "Press ENTER directly to return"
+            write(*,*) "or press ENTER directly to return"
             read(*, "(a)") c200tmp
             if (len_trim(c200tmp) == 0) exit
             read(c200tmp, *, iostat=ierr_io) iorb, jorb
             if (ierr_io /= 0) then
-                write(*,"(a)") " Invalid input! Enter two orbital indices separated by comma or space."
+                write(*,"(a)") " Invalid input! Enter two orbital indices separated by comma or space"
                 cycle
             end if
             if (iorb < 1 .or. iorb > nmo_avail .or. jorb < 1 .or. jorb > nmo_avail) then
@@ -6556,10 +6556,12 @@ contains
         character(len=*), intent(in) :: label
         real(dp), intent(in) :: val
         write(*,"(a)") label
-        if ((abs(val) >= 1.0e-4_dp .and. abs(val) < 1.0e5_dp) .or. val == 0.0_dp) then
-            write(*,"(2x,f16.10,' a.u. (',f14.4,' kcal/mol)')") val, val * au2kcal
+        if ((abs(val) >= 1.0e-4_dp .and. abs(val) < 1.0e3_dp) .or. val == 0.0_dp) then
+            write(*,"(2x,f15.10,' a.u. (',f13.6,' eV,',f13.4,' kcal/mol)')") &
+                val, val * au2eV, val * au2kcal
         else
-            write(*,"(2x,ES19.10E3,' a.u. (',ES15.6E3,' kcal/mol)')") val, val * au2kcal
+            write(*,"(2x,ES19.10E3,' a.u. (',ES15.6E3,' eV,',ES15.6E3,' kcal/mol)')") &
+                val, val * au2eV, val * au2kcal
         end if
     end subroutine print_val_units
 
