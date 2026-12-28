@@ -49,7 +49,7 @@ do while(.true.)
 	write(*,*) "36 Invert phase of some orbitals"
 	write(*,*) "37 Split spatial orbitals as alpha and beta spin orbitals"
     write(*,*) "38 Make orbital occupations integer and satisfy Aufbau principle"
-	if (allocated(CObasa)) write(*,*) "39 Determine irreducible representation of orbitals"
+	if (allocated(CObasa)) write(*,*) "39 Determine irreducible representation of orbitals and electronic state"
 	read(*,*) isel
 	
 	if (isel==-1) then

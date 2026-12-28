@@ -29,18 +29,26 @@
 ! External subroutines (callable directly without "use symmetry"):
 !   - sym_get_pg               : Lightweight helper returning only point-group label
 !   - sym_get_pg_and_eqvatm    : Determine point group and equivalent atom classes
-!   - det_orb_irrep            : Basis/coefficient-space orbital irrep determination (Function 6, option 39)
+!   - symm_geom_to_PG          : Symmetrize current geometry to a chosen point group (Function 300, option 7-40)
+!   - det_orb_irrep            : Basis/coefficient-space orbital IRREP determination (Function 6, option 39)
+!   - det_vib_irrep            : Vibrational mode IRREP determination (Function 300, option 14)
 !
 ! Module public derived types (available via "use symmetry"):
-!   - symop_t    : Single verified symmetry operation (R, kind, axis, class, perm)
-!   - symclass_t : Conjugacy class of operations (label, size, member indices)
-!   - chartab_t  : Exact analytical real character table for the point group
-!   - sym_info_t : Complete symmetry analysis result object
+!   - symop_t         : Single verified symmetry operation (R, kind, axis, class, perm)
+!   - symclass_t      : Conjugacy class of operations (label, size, member indices)
+!   - chartab_t       : Exact analytical real character table for the point group
+!   - sym_info_t      : Complete symmetry analysis result object
+!   - sym_eff_group_t : Flattened operation/character representation for irrep projection
 !
 ! Module public routines (available via "use symmetry"):
 !   - sym_analyze              : Full point-group, class, chartab & orbit analysis
 !   - sym_symmetrize_coords    : Project noisy coordinates onto exact group symmetry
 !   - sym_get_abelian_subgroup : Extract largest Abelian subgroup (D2h/C2v/C2h/...)
+!   - sym_build_eff_group      : Build flattened group ops/characters (finite & linear)
+!   - sym_free_eff_group       : Deallocate dynamic memory in sym_eff_group_t
+!   - sym_project_vib_modes    : Project 3N vibrational displacement modes onto irreps
+!   - sym_dom_irrep            : Select dominant irrep label and purity percentage
+!   - sym_trans_rot_frac       : Compute rigid-body translation/rotation fraction of a mode
 !   - sym_print_summary        : Print formatted symmetry report to any unit
 !   - sym_free                 : Deallocate all dynamic memory in sym_info_t
 !   - sym_rotmat_axis          : Construct exact 3x3 proper rotation matrix
@@ -161,6 +169,24 @@ module symmetry
     integer, allocatable :: atm_class(:)   ! atm_class(i) = class index of atom i
   end type sym_info_t
 
+  !-----------------------------------------------------------------------------
+  ! Derived type: sym_eff_group_t
+  ! Flattened operation matrices, atom permutations, projector prefactors, and
+  ! characters for direct irrep projection (covers all finite groups as well as
+  ! exact finite subgroup discretizations of linear Cinfv/Dinfh groups).
+  !-----------------------------------------------------------------------------
+  type, public :: sym_eff_group_t
+    integer :: natoms = 0
+    integer :: nops = 0
+    integer :: nirrep = 0
+    real(sym_wp),     allocatable :: R(:,:,:)       ! (3, 3, nops) in input frame
+    integer,          allocatable :: perm(:,:)      ! (natoms, nops)
+    real(sym_wp),     allocatable :: chi(:,:)       ! (nirrep, nops)
+    real(sym_wp),     allocatable :: proj(:)        ! (nirrep)
+    character(len=6), allocatable :: irrep_label(:) ! (nirrep)
+    integer,          allocatable :: irrep_dim(:)   ! (nirrep)
+  end type sym_eff_group_t
+
   ! Internal structure for radial-shell acceleration
   type :: atom_shells_t
     integer :: natoms = 0
@@ -190,6 +216,11 @@ module symmetry
   public :: sym_analyze
   public :: sym_symmetrize_coords
   public :: sym_get_abelian_subgroup
+  public :: sym_build_eff_group
+  public :: sym_free_eff_group
+  public :: sym_project_vib_modes
+  public :: sym_dom_irrep
+  public :: sym_trans_rot_frac
   public :: sym_print_summary
   public :: sym_free
   public :: sym_rotmat_axis
@@ -4231,6 +4262,337 @@ contains
     end do
   end function uf_find
 
+!===============================================================================
+! SECTION 7: EFFECTIVE PROJECTION GROUPS & VIBRATIONAL PROJECTION KERNELS
+!===============================================================================
+
+  !-----------------------------------------------------------------------------
+  ! Subroutine: sym_free_eff_group
+  !-----------------------------------------------------------------------------
+  subroutine sym_free_eff_group(eff)
+    type(sym_eff_group_t), intent(inout) :: eff
+    if (allocated(eff%R))           deallocate(eff%R)
+    if (allocated(eff%perm))        deallocate(eff%perm)
+    if (allocated(eff%chi))         deallocate(eff%chi)
+    if (allocated(eff%proj))        deallocate(eff%proj)
+    if (allocated(eff%irrep_label)) deallocate(eff%irrep_label)
+    if (allocated(eff%irrep_dim))   deallocate(eff%irrep_dim)
+    eff%natoms = 0
+    eff%nops = 0
+    eff%nirrep = 0
+  end subroutine sym_free_eff_group
+
+  !-----------------------------------------------------------------------------
+  ! Subroutine: sym_build_eff_group
+  !
+  ! Purpose:
+  !   Builds flattened operation matrices, atom permutations, projector
+  !   prefactors, and real characters from sym_info_t for irrep projection.
+  !   Supports all finite point groups as well as linear Cinfv/Dinfh groups
+  !   (discretized exactly via C_nv / C_nv x Ci up to angular momentum
+  !   |Lambda| <= max_lin_m; default max_lin_m = 6, use 1 for vibrations).
+  !   For PG_FAM_KH, returns eff%nops = 0 (handled separately if needed).
+  !-----------------------------------------------------------------------------
+  subroutine sym_build_eff_group(info, eff, max_lin_m)
+    type(sym_info_t),      intent(in)           :: info
+    type(sym_eff_group_t), intent(out)          :: eff
+    integer,               intent(in), optional :: max_lin_m
+
+    integer :: g, ir, k, m, nat, mmax, n_ord, nblk
+    real(sym_wp) :: ez(3), ey(3), R_sv0(3,3), ang
+    character(len=6), parameter :: lin_g(8) = (/ &
+      'SGg+  ', 'SGg-  ', 'PIg   ', 'DLg   ', 'PHg   ', 'GMg   ', 'Hg    ', 'Ig    ' /)
+    character(len=6), parameter :: lin_u(8) = (/ &
+      'SGu+  ', 'SGu-  ', 'PIu   ', 'DLu   ', 'PHu   ', 'GMu   ', 'Hu    ', 'Iu    ' /)
+    character(len=6), parameter :: lin_c(8) = (/ &
+      'SG+   ', 'SG-   ', 'PI    ', 'DL    ', 'PH    ', 'GM    ', 'H     ', 'I     ' /)
+
+    call sym_free_eff_group(eff)
+    nat = info%natoms
+    if (nat < 1) return
+    eff%natoms = nat
+
+    if (info%group_order > 0) then
+      eff%nops = info%nops
+      eff%nirrep = info%chartab%nirrep
+      allocate(eff%R(3, 3, eff%nops), eff%perm(nat, eff%nops))
+      allocate(eff%chi(eff%nirrep, eff%nops), eff%proj(eff%nirrep))
+      allocate(eff%irrep_label(eff%nirrep), eff%irrep_dim(eff%nirrep))
+      do g = 1, eff%nops
+        eff%R(:, :, g) = info%ops(g)%R
+        eff%perm(:, g) = info%ops(g)%perm(:)
+        do ir = 1, eff%nirrep
+          eff%chi(ir, g) = info%chartab%chi(ir, info%ops(g)%class_id)
+        end do
+      end do
+      do ir = 1, eff%nirrep
+        eff%irrep_label(ir) = adjustl(info%chartab%irrep_label(ir))
+        eff%irrep_dim(ir) = info%chartab%irrep_dim(ir)
+        eff%proj(ir) = info%chartab%proj_factor(ir)
+      end do
+    else if (info%pg_family == PG_FAM_CINFV .or. info%pg_family == PG_FAM_DINFH) then
+      mmax = 6
+      if (present(max_lin_m)) mmax = max(1, min(6, max_lin_m))
+      n_ord = max(2 * mmax + 1, 5)
+      nblk = 2 + mmax
+      ez = info%axes(:, 3)
+      ey = info%axes(:, 2)
+      R_sv0 = sym_reflmat_normal(ey)
+      if (info%pg_family == PG_FAM_CINFV) then
+        eff%nops = 2 * n_ord
+        eff%nirrep = nblk
+      else
+        eff%nops = 4 * n_ord
+        eff%nirrep = 2 * nblk
+      end if
+      allocate(eff%R(3, 3, eff%nops), eff%perm(nat, eff%nops))
+      allocate(eff%chi(eff%nirrep, eff%nops), eff%proj(eff%nirrep))
+      allocate(eff%irrep_label(eff%nirrep), eff%irrep_dim(eff%nirrep))
+      eff%chi = 0.0d0
+
+      do k = 1, n_ord
+        ang = TWOPI * real(k - 1, sym_wp) / real(n_ord, sym_wp)
+        eff%R(:, :, k) = sym_rotmat_axis(ez, ang)
+        eff%R(:, :, n_ord + k) = matmul(eff%R(:, :, k), R_sv0)
+        do ir = 1, nat
+          eff%perm(ir, k) = ir
+          eff%perm(ir, n_ord + k) = ir
+        end do
+      end do
+
+      if (info%pg_family == PG_FAM_CINFV) then
+        eff%irrep_label(1:nblk) = lin_c(1:nblk)
+        eff%irrep_dim(1:2) = 1
+        eff%irrep_dim(3:nblk) = 2
+        eff%proj(1:2) = 1.0d0 / real(eff%nops, sym_wp)
+        eff%proj(3:nblk) = 2.0d0 / real(eff%nops, sym_wp)
+        eff%chi(1, 1:eff%nops) = 1.0d0
+        eff%chi(2, 1:n_ord) = 1.0d0
+        eff%chi(2, n_ord + 1:eff%nops) = -1.0d0
+        do m = 1, mmax
+          do k = 1, n_ord
+            ang = TWOPI * real(m * (k - 1), sym_wp) / real(n_ord, sym_wp)
+            eff%chi(2 + m, k) = 2.0d0 * cos(ang)
+          end do
+        end do
+      else
+        do k = 1, 2 * n_ord
+          eff%R(:, :, 2 * n_ord + k) = -eff%R(:, :, k)
+          eff%perm(:, 2 * n_ord + k) = info%ops(2)%perm(:)
+        end do
+        eff%irrep_label(1:nblk) = lin_g(1:nblk)
+        eff%irrep_label(nblk + 1:2 * nblk) = lin_u(1:nblk)
+        eff%irrep_dim(1:2) = 1
+        eff%irrep_dim(3:nblk) = 2
+        eff%irrep_dim(nblk + 1:nblk + 2) = 1
+        eff%irrep_dim(nblk + 3:2 * nblk) = 2
+        eff%proj(1:2) = 1.0d0 / real(eff%nops, sym_wp)
+        eff%proj(3:nblk) = 2.0d0 / real(eff%nops, sym_wp)
+        eff%proj(nblk + 1:nblk + 2) = 1.0d0 / real(eff%nops, sym_wp)
+        eff%proj(nblk + 3:2 * nblk) = 2.0d0 / real(eff%nops, sym_wp)
+        eff%chi(1, 1:2 * n_ord) = 1.0d0
+        eff%chi(2, 1:n_ord) = 1.0d0
+        eff%chi(2, n_ord + 1:2 * n_ord) = -1.0d0
+        do m = 1, mmax
+          do k = 1, n_ord
+            ang = TWOPI * real(m * (k - 1), sym_wp) / real(n_ord, sym_wp)
+            eff%chi(2 + m, k) = 2.0d0 * cos(ang)
+          end do
+        end do
+        eff%chi(1:nblk, 2 * n_ord + 1:eff%nops) = eff%chi(1:nblk, 1:2 * n_ord)
+        eff%chi(nblk + 1:2 * nblk, 1:2 * n_ord) = eff%chi(1:nblk, 1:2 * n_ord)
+        eff%chi(nblk + 1:2 * nblk, 2 * n_ord + 1:eff%nops) = -eff%chi(1:nblk, 1:2 * n_ord)
+      end if
+    end if
+  end subroutine sym_build_eff_group
+
+  !-----------------------------------------------------------------------------
+  ! Subroutine: sym_dom_irrep
+  !
+  ! Purpose:
+  !   Extracts the dominant irrep label, purity percentage, and index from an
+  !   irrep weight vector. Returns '?' if total weight is negligible or the
+  !   dominant purity falls below pur_thr.
+  !-----------------------------------------------------------------------------
+  subroutine sym_dom_irrep(nirrep, w, labels, pur_thr, lab, pct, ir_best)
+    integer,          intent(in)  :: nirrep
+    real(sym_wp),     intent(in)  :: w(nirrep), pur_thr
+    character(len=*), intent(in)  :: labels(nirrep)
+    character(len=*), intent(out) :: lab
+    real(sym_wp),     intent(out) :: pct
+    integer,          intent(out) :: ir_best
+
+    real(sym_wp) :: wsum
+
+    if (nirrep < 1) then
+      lab = '?'
+      pct = 0.0d0
+      ir_best = 1
+      return
+    end if
+    wsum = sum(max(w, 0.0d0))
+    if (wsum <= 1.0d-8) then
+      lab = '?'
+      pct = 0.0d0
+      ir_best = 1
+      return
+    end if
+    ir_best = maxloc(w, dim=1)
+    pct = 100.0d0 * max(w(ir_best), 0.0d0) / wsum
+    if (pct + 1.0d-6 >= pur_thr) then
+      lab = trim(adjustl(labels(ir_best)))
+    else
+      lab = '?'
+    end if
+  end subroutine sym_dom_irrep
+
+  !-----------------------------------------------------------------------------
+  ! Subroutine: sym_project_vib_modes
+  !
+  ! Purpose:
+  !   Projects 3N vibrational displacement vectors onto every irreducible
+  !   representation of eff via exact orthogonal group projectors:
+  !     w_Gamma(u) = proj(Gamma) * sum_g chi(Gamma, g) * <q, D(g) q> / <q, q>,
+  !   where (D(g) q)_{perm(i, g)} = R_g q_i. If optional masses(:) is present,
+  !   uses mass-weighted coordinates q_i = sqrt(m_i) * u_i (orthonormal normal
+  !   mode metric); otherwise uses unweighted Cartesian displacements q_i = u_i.
+  !-----------------------------------------------------------------------------
+  subroutine sym_project_vib_modes(eff, natoms, nmode, mode_vec, weights, masses)
+    type(sym_eff_group_t), intent(in)           :: eff
+    integer,               intent(in)           :: natoms, nmode
+    real(sym_wp),          intent(in)           :: mode_vec(3, natoms, nmode)
+    real(sym_wp),          intent(out)          :: weights(eff%nirrep, nmode)
+    real(sym_wp),          intent(in), optional :: masses(natoms)
+
+    real(sym_wp), allocatable :: sq_w(:), q(:,:)
+    real(sym_wp) :: nrm2, inv_nrm, ovl, rv(3)
+    integer :: im, i, j, g, ir
+
+    weights = 0.0d0
+    if (eff%nops <= 0 .or. eff%nirrep <= 0 .or. nmode <= 0 .or. natoms <= 0) return
+
+    allocate(sq_w(natoms), q(3, natoms))
+    if (present(masses)) then
+      do i = 1, natoms
+        if (masses(i) > 1.0d-10) then
+          sq_w(i) = sqrt(masses(i))
+        else
+          sq_w(i) = 1.0d0
+        end if
+      end do
+    else
+      sq_w = 1.0d0
+    end if
+
+    do im = 1, nmode
+      nrm2 = 0.0d0
+      do i = 1, natoms
+        q(:, i) = sq_w(i) * mode_vec(:, i, im)
+        nrm2 = nrm2 + dot_product(q(:, i), q(:, i))
+      end do
+      if (nrm2 <= 1.0d-20) cycle
+      inv_nrm = 1.0d0 / sqrt(nrm2)
+      q = q * inv_nrm
+
+      do g = 1, eff%nops
+        ovl = 0.0d0
+        do i = 1, natoms
+          j = eff%perm(i, g)
+          rv(1) = eff%R(1, 1, g) * q(1, i) + eff%R(1, 2, g) * q(2, i) + eff%R(1, 3, g) * q(3, i)
+          rv(2) = eff%R(2, 1, g) * q(1, i) + eff%R(2, 2, g) * q(2, i) + eff%R(2, 3, g) * q(3, i)
+          rv(3) = eff%R(3, 1, g) * q(1, i) + eff%R(3, 2, g) * q(2, i) + eff%R(3, 3, g) * q(3, i)
+          ovl = ovl + q(1, j) * rv(1) + q(2, j) * rv(2) + q(3, j) * rv(3)
+        end do
+        do ir = 1, eff%nirrep
+          weights(ir, im) = weights(ir, im) + eff%proj(ir) * eff%chi(ir, g) * ovl
+        end do
+      end do
+      where (abs(weights(:, im)) < 1.0d-10) weights(:, im) = 0.0d0
+    end do
+
+    deallocate(sq_w, q)
+  end subroutine sym_project_vib_modes
+
+  !-----------------------------------------------------------------------------
+  ! Subroutine: sym_trans_rot_frac
+  !
+  ! Purpose:
+  !   Computes the squared overlap fraction [0, 1] of an unweighted Cartesian
+  !   displacement vector vec(3, natoms) with the 6D (or 5D for linear)
+  !   rigid-body translation + rotation subspace. Used to cleanly identify and
+  !   filter rigid-body modes (e.g. ORCA UseSym modes 0..5).
+  !-----------------------------------------------------------------------------
+  subroutine sym_trans_rot_frac(natoms, coord, vec, frac)
+    integer,      intent(in)  :: natoms
+    real(sym_wp), intent(in)  :: coord(3, natoms), vec(3, natoms)
+    real(sym_wp), intent(out) :: frac
+
+    real(sym_wp) :: ctr(3), r(3), vnorm2, bnorm, ovl
+    real(sym_wp), allocatable :: basis(:,:), cand(:)
+    integer :: i, k, j, nb, ndof
+
+    frac = 0.0d0
+    if (natoms < 1) return
+    ndof = 3 * natoms
+
+    vnorm2 = sum(vec * vec)
+    if (vnorm2 <= 1.0d-20) then
+      frac = 1.0d0
+      return
+    end if
+
+    ctr = 0.0d0
+    do i = 1, natoms
+      ctr = ctr + coord(:, i)
+    end do
+    ctr = ctr / real(natoms, sym_wp)
+
+    allocate(basis(ndof, 6), cand(ndof))
+    nb = 0
+    do k = 1, 6
+      cand = 0.0d0
+      if (k <= 3) then
+        do i = 1, natoms
+          cand(3 * (i - 1) + k) = 1.0d0
+        end do
+      else
+        do i = 1, natoms
+          r = coord(:, i) - ctr
+          if (k == 4) then
+            cand(3 * (i - 1) + 2) = -r(3)
+            cand(3 * (i - 1) + 3) =  r(2)
+          else if (k == 5) then
+            cand(3 * (i - 1) + 1) =  r(3)
+            cand(3 * (i - 1) + 3) = -r(1)
+          else
+            cand(3 * (i - 1) + 1) = -r(2)
+            cand(3 * (i - 1) + 2) =  r(1)
+          end if
+        end do
+      end if
+      do j = 1, nb
+        cand = cand - dot_product(basis(:, j), cand) * basis(:, j)
+      end do
+      bnorm = sqrt(dot_product(cand, cand))
+      if (bnorm > 1.0d-8) then
+        nb = nb + 1
+        basis(:, nb) = cand / bnorm
+      end if
+    end do
+
+    do i = 1, natoms
+      cand(3 * (i - 1) + 1:3 * i) = vec(:, i)
+    end do
+    cand = cand / sqrt(vnorm2)
+    frac = 0.0d0
+    do j = 1, nb
+      ovl = dot_product(basis(:, j), cand)
+      frac = frac + ovl * ovl
+    end do
+
+    deallocate(basis, cand)
+  end subroutine sym_trans_rot_frac
+
 end module symmetry
 
 
@@ -4334,6 +4696,368 @@ subroutine sym_get_pg_and_eqvatm(natoms, atnum, coord, tol, pglabel, &
 
   call sym_free(info)
 end subroutine sym_get_pg_and_eqvatm
+
+
+!!---------- Symmetrize current isolated molecular geometry to a chosen point group
+! First determines the current point group using a tight tolerance (0.0001 Angstrom),
+! then progressively loosens the tolerance up to tol_max to discover any higher-order
+! point groups (pre-verified against atom collapse and re-checked at tight tolerance),
+! displays them with their RMSD and maximum atomic displacement, and lets the user
+! choose which point group to symmetrize the system into.
+subroutine symm_geom_to_PG
+use defvar
+use symmetry
+implicit real*8 (a-h,o-z)
+integer, parameter :: MAX_CAND = 64
+integer, parameter :: NBASE_TOL = 24
+real*8, parameter :: base_tols(NBASE_TOL) = (/ &
+    0.0002D0, 0.0005D0, 0.0010D0, 0.0020D0, 0.0030D0, 0.0050D0, &
+    0.0070D0, 0.0100D0, 0.0150D0, 0.0200D0, 0.0300D0, 0.0400D0, &
+    0.0500D0, 0.0700D0, 0.1000D0, 0.1300D0, 0.1600D0, 0.2000D0, &
+    0.2500D0, 0.3000D0, 0.3500D0, 0.4000D0, 0.4500D0, 0.5000D0 /)
+
+real*8, allocatable :: coord(:,:), sym_try(:,:), cand_xyz(:,:,:)
+integer, allocatable :: atnum(:)
+character(len=5) :: cand_pg(MAX_CAND), base_pg
+integer :: cand_ord(MAX_CAND), cand_fam(MAX_CAND), cand_rank(MAX_CAND)
+real*8 :: cand_tol(MAX_CAND), cand_rmsd(MAX_CAND), cand_maxd(MAX_CAND)
+logical :: cand_is_curr(MAX_CAND)
+real*8 :: tol_tight, tol_max, tol_k, d_min, d_min_sym, rmsd, maxd, dist
+real*8 :: tol_grid(128)
+integer :: ntol, itol, ncand, ic, jc, base_ord, base_fam, base_rank
+integer :: rk, rk_ver, idx_dup, isel, ierr, i, j, idx_best
+type(sym_info_t) :: info_base, info_k, info_ver
+
+if (ncenter <= 0) then
+    write(*,*) "Error: No atoms are present in the system!"
+    return
+end if
+
+if (ncenter == 1) then
+    write(*,*) "Current point group: Kh (single atom, no symmetrization is needed)"
+    return
+end if
+
+allocate(coord(3, ncenter), sym_try(3, ncenter), atnum(ncenter))
+allocate(cand_xyz(3, ncenter, MAX_CAND))
+do i = 1, ncenter
+    atnum(i) = a(i)%index
+    coord(1, i) = a(i)%x * b2a
+    coord(2, i) = a(i)%y * b2a
+    coord(3, i) = a(i)%z * b2a
+end do
+
+! Compute minimum pairwise interatomic distance (Angstrom) to guard against atom collapse
+d_min = 1.0D30
+do i = 1, ncenter - 1
+    do j = i + 1, ncenter
+        dist = dsqrt((coord(1,i)-coord(1,j))**2 + (coord(2,i)-coord(2,j))**2 + (coord(3,i)-coord(3,j))**2)
+        if (dist < d_min) d_min = dist
+    end do
+end do
+
+tol_tight = 1.0D-4 ! Tight tolerance (Angstrom) for current exact point group
+tol_max   = 0.50D0 ! Default upper limit (Angstrom) when loosening tolerance
+
+do while (.true.)
+    ! Determine current point group at tight tolerance
+    call sym_analyze(ncenter, atnum, coord, tol_tight, info_base, ierr)
+    base_pg   = info_base%pg_label
+    base_ord  = info_base%group_order
+    base_fam  = info_base%pg_family
+    base_rank = sym_pg_rank(base_fam, base_ord)
+
+    write(*,*)
+    if (base_ord > 0) then
+        write(*,"(a,f7.4,a,a,a,i0,a,es9.2,a)") &
+            " Current point group (tolerance = ", tol_tight, " Angstrom): ", trim(base_pg), &
+            " (order = ", base_ord, ", max deviation = ", info_base%max_sym_err, " Angstrom)"
+    else
+        write(*,"(a,f7.4,a,a,a,es9.2,a)") &
+            " Current point group (tolerance = ", tol_tight, " Angstrom): ", trim(base_pg), &
+            " (order = inf, max deviation = ", info_base%max_sym_err, " Angstrom)"
+    end if
+
+    ! Build progressive tolerance grid from > tol_tight up to tol_max
+    ntol = 0
+    do itol = 1, NBASE_TOL
+        if (base_tols(itol) > tol_tight .and. base_tols(itol) <= tol_max + 1.0D-12) then
+            ntol = ntol + 1
+            tol_grid(ntol) = base_tols(itol)
+        end if
+    end do
+    if (ntol == 0) then
+        if (tol_max > tol_tight) then
+            ntol = 1
+            tol_grid(1) = tol_max
+        end if
+    else
+        tol_k = tol_grid(ntol)
+        do while (tol_k < tol_max - 1.0D-9 .and. ntol < size(tol_grid))
+            tol_k = min(tol_max, tol_k * 1.25D0)
+            ntol = ntol + 1
+            tol_grid(ntol) = tol_k
+        end do
+    end if
+
+    ncand = 0
+    cand_is_curr = .false.
+
+    ! If current point group is already non-trivial (> C1) and has non-negligible residual,
+    ! offer polishing to exact symmetry in the current point group as candidate #1.
+    if (base_rank > 1 .and. info_base%max_sym_err > 1.0D-11) then
+        call sym_symmetrize_coords(info_base, coord, sym_try)
+        call calc_geom_disp(ncenter, coord, sym_try, rmsd, maxd)
+        ncand = 1
+        cand_pg(1)      = base_pg
+        cand_ord(1)     = base_ord
+        cand_fam(1)     = base_fam
+        cand_rank(1)    = base_rank
+        cand_tol(1)     = tol_tight
+        cand_rmsd(1)    = rmsd
+        cand_maxd(1)    = maxd
+        cand_xyz(:,:,1) = sym_try
+        cand_is_curr(1) = .true.
+    end if
+
+    ! Progressively loosen tolerance to discover verified higher-order point groups
+    if (base_fam /= PG_FAM_DINFH .and. base_fam /= PG_FAM_KH) then
+        do itol = 1, ntol
+            tol_k = tol_grid(itol)
+            call sym_analyze(ncenter, atnum, coord, tol_k, info_k, ierr)
+            if (ierr /= 0) then
+                call sym_free(info_k)
+                cycle
+            end if
+            rk = sym_pg_rank(info_k%pg_family, info_k%group_order)
+            if (rk <= base_rank) then
+                call sym_free(info_k)
+                cycle
+            end if
+
+            call sym_symmetrize_coords(info_k, coord, sym_try)
+
+            ! Reject if symmetrization collapses any pair of distinct atoms
+            d_min_sym = 1.0D30
+            do i = 1, ncenter - 1
+                do j = i + 1, ncenter
+                    dist = dsqrt((sym_try(1,i)-sym_try(1,j))**2 + &
+                                 (sym_try(2,i)-sym_try(2,j))**2 + &
+                                 (sym_try(3,i)-sym_try(3,j))**2)
+                    if (dist < d_min_sym) d_min_sym = dist
+                end do
+            end do
+            if (d_min > 1.0D-6 .and. d_min_sym < 0.5D0 * d_min) then
+                call sym_free(info_k)
+                cycle
+            end if
+
+            ! Re-verify that symmetrized coordinates genuinely realize at least this point group
+            call sym_analyze(ncenter, atnum, sym_try, tol_tight, info_ver, ierr)
+            rk_ver = sym_pg_rank(info_ver%pg_family, info_ver%group_order)
+            if (ierr /= 0 .or. rk_ver < rk .or. rk_ver <= base_rank) then
+                call sym_free(info_ver)
+                call sym_free(info_k)
+                cycle
+            end if
+
+            call calc_geom_disp(ncenter, coord, sym_try, rmsd, maxd)
+
+            ! Deduplicate by verified point-group label; keep lowest RMSD realization
+            idx_dup = 0
+            do ic = 1, ncand
+                if (.not. cand_is_curr(ic) .and. trim(cand_pg(ic)) == trim(info_ver%pg_label)) then
+                    idx_dup = ic
+                    exit
+                end if
+            end do
+
+            if (idx_dup > 0) then
+                if (rmsd < cand_rmsd(idx_dup) - 1.0D-10) then
+                    cand_tol(idx_dup)      = tol_k
+                    cand_rmsd(idx_dup)     = rmsd
+                    cand_maxd(idx_dup)     = maxd
+                    cand_xyz(:,:,idx_dup)  = sym_try
+                end if
+            else if (ncand < MAX_CAND) then
+                ncand = ncand + 1
+                cand_pg(ncand)      = info_ver%pg_label
+                cand_ord(ncand)     = info_ver%group_order
+                cand_fam(ncand)     = info_ver%pg_family
+                cand_rank(ncand)    = rk_ver
+                cand_tol(ncand)     = tol_k
+                cand_rmsd(ncand)    = rmsd
+                cand_maxd(ncand)    = maxd
+                cand_xyz(:,:,ncand) = sym_try
+                cand_is_curr(ncand) = .false.
+            end if
+
+            if (info_ver%pg_family == PG_FAM_DINFH .or. info_ver%pg_family == PG_FAM_KH) then
+                call sym_free(info_ver)
+                call sym_free(info_k)
+                exit
+            end if
+            call sym_free(info_ver)
+            call sym_free(info_k)
+        end do
+    end if
+    call sym_free(info_base)
+
+    ! Sort higher-order candidates by ascending rank, then ascending RMSD
+    do ic = 1, ncand - 1
+        if (cand_is_curr(ic)) cycle
+        idx_best = ic
+        do jc = ic + 1, ncand
+            if (cand_is_curr(jc)) cycle
+            if (cand_rank(jc) < cand_rank(idx_best) .or. &
+                (cand_rank(jc) == cand_rank(idx_best) .and. cand_rmsd(jc) < cand_rmsd(idx_best))) then
+                idx_best = jc
+            end if
+        end do
+        if (idx_best /= ic) call swap_cand(ic, idx_best)
+    end do
+
+    ! Display choices to user
+    write(*,*)
+    if (count(.not. cand_is_curr(1:ncand)) > 0) then
+        write(*,"(a,f6.3,a)") " Higher-order point group(s) found by loosening tolerance up to ", tol_max, " Angstrom:"
+    else
+        write(*,"(a,f6.3,a)") " No higher-order point group was found within tolerance up to ", tol_max, " Angstrom."
+    end if
+    write(*,"(a,f6.3,a)") " -1: Change maximum search tolerance (current: ", tol_max, " Angstrom)"
+    write(*,"(a)")        "  0: Return without modifying geometry"
+    do ic = 1, ncand
+        if (cand_is_curr(ic)) then
+            if (cand_ord(ic) > 0) then
+                write(*,"(i3,': ',a5,' (current, polish to exact; order = ',i4,', RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_ord(ic), cand_rmsd(ic), cand_maxd(ic)
+            else
+                write(*,"(i3,': ',a5,' (current, polish to exact; order =  inf, RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_rmsd(ic), cand_maxd(ic)
+            end if
+        else
+            if (cand_ord(ic) > 0) then
+                write(*,"(i3,': ',a5,' (order = ',i4,', tol = ',f7.4,' A, RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_ord(ic), cand_tol(ic), cand_rmsd(ic), cand_maxd(ic)
+            else
+                write(*,"(i3,': ',a5,' (order =  inf, tol = ',f7.4,' A, RMSD = ',f9.5,' A, max disp. = ',f9.5,' A)')") &
+                    ic, cand_pg(ic), cand_tol(ic), cand_rmsd(ic), cand_maxd(ic)
+            end if
+        end if
+    end do
+
+    write(*,*)
+    write(*,*) "Input the index of the target point group to symmetrize to:"
+    read(*,*) isel
+
+    if (isel == 0) then
+        exit
+    else if (isel == -1) then
+        write(*,*) "Input new maximum search tolerance in Angstrom (e.g. 1.0):"
+        read(*,*) tol_k
+        if (tol_k > tol_tight) then
+            tol_max = tol_k
+        else
+            write(*,"(a,f7.4,a)") " Error: Maximum tolerance must be larger than ", tol_tight, " Angstrom"
+        end if
+        cycle
+    else if (isel < 1 .or. isel > ncand) then
+        write(*,*) "Error: Invalid selection!"
+        cycle
+    end if
+
+    ! Apply chosen symmetrization directly in current molecular orientation
+    sym_try = cand_xyz(:, :, isel)
+
+    ! Update Multiwfn global atomic coordinates (Bohr)
+    do i = 1, ncenter
+        a(i)%x = sym_try(1, i) / b2a
+        a(i)%y = sym_try(2, i) / b2a
+        a(i)%z = sym_try(3, i) / b2a
+    end do
+    if (allocated(connmat)) deallocate(connmat)
+
+    ! Deallocate wavefunction information if loaded, since atomic geometry has changed
+    if (allocated(b) .or. allocated(CObasa)) then
+        if (loadcharge == -99 .and. nelec > 0.0D0) then
+            loadcharge = nint(sum(a(:)%charge) - nelec)
+        end if
+        call dealloall(2)
+        write(*,"(a)") " Note: All wavefunction information has been deallocated because the geometry has been symmetrized"
+    end if
+
+    ! Re-verify final geometry at tight tolerance
+    call sym_analyze(ncenter, atnum, sym_try, tol_tight, info_ver, ierr)
+    write(*,*)
+    if (info_ver%group_order > 0) then
+        write(*,"(a,a,a,i0,a)") " Done! Geometry has been symmetrized to ", trim(info_ver%pg_label), &
+            " (order = ", info_ver%group_order, ")"
+    else
+        write(*,"(a,a,a)") " Done! Geometry has been symmetrized to ", trim(info_ver%pg_label), " (order = inf)"
+    end if
+    write(*,"(a,f10.6,a,f10.6,a)") " RMSD = ", cand_rmsd(isel), " Angstrom,  max atomic displacement = ", &
+        cand_maxd(isel), " Angstrom"
+    write(*,"(a,es10.3,a)") " Verified max symmetry deviation: ", info_ver%max_sym_err, " Angstrom"
+    call sym_free(info_ver)
+    exit
+end do
+
+deallocate(coord, sym_try, atnum, cand_xyz)
+
+contains
+
+integer function sym_pg_rank(fam, g_ord)
+    integer, intent(in) :: fam, g_ord
+    if (fam == PG_FAM_KH) then
+        sym_pg_rank = 1000003
+    else if (fam == PG_FAM_DINFH) then
+        sym_pg_rank = 1000002
+    else if (fam == PG_FAM_CINFV) then
+        sym_pg_rank = 1000001
+    else
+        sym_pg_rank = max(g_ord, 1)
+    end if
+end function sym_pg_rank
+
+subroutine calc_geom_disp(nat, c1, c2, rmsd_out, maxd_out)
+    integer, intent(in) :: nat
+    real*8, intent(in)  :: c1(3, nat), c2(3, nat)
+    real*8, intent(out) :: rmsd_out, maxd_out
+    real*8 :: d2, s2, dm
+    integer :: k
+    s2 = 0.0D0
+    dm = 0.0D0
+    do k = 1, nat
+        d2 = (c1(1,k)-c2(1,k))**2 + (c1(2,k)-c2(2,k))**2 + (c1(3,k)-c2(3,k))**2
+        s2 = s2 + d2
+        if (d2 > dm) dm = d2
+    end do
+    rmsd_out = dsqrt(s2 / dble(nat))
+    maxd_out = dsqrt(dm)
+end subroutine calc_geom_disp
+
+subroutine swap_cand(i1, i2)
+    integer, intent(in) :: i1, i2
+    character(len=5) :: t_pg
+    integer :: t_i
+    real*8 :: t_r
+    logical :: t_l
+    real*8, allocatable :: t_xyz(:,:)
+
+    t_pg = cand_pg(i1); cand_pg(i1) = cand_pg(i2); cand_pg(i2) = t_pg
+    t_i = cand_ord(i1); cand_ord(i1) = cand_ord(i2); cand_ord(i2) = t_i
+    t_i = cand_fam(i1); cand_fam(i1) = cand_fam(i2); cand_fam(i2) = t_i
+    t_i = cand_rank(i1); cand_rank(i1) = cand_rank(i2); cand_rank(i2) = t_i
+    t_r = cand_tol(i1); cand_tol(i1) = cand_tol(i2); cand_tol(i2) = t_r
+    t_r = cand_rmsd(i1); cand_rmsd(i1) = cand_rmsd(i2); cand_rmsd(i2) = t_r
+    t_r = cand_maxd(i1); cand_maxd(i1) = cand_maxd(i2); cand_maxd(i2) = t_r
+    t_l = cand_is_curr(i1); cand_is_curr(i1) = cand_is_curr(i2); cand_is_curr(i2) = t_l
+    allocate(t_xyz(3, ncenter))
+    t_xyz = cand_xyz(:,:,i1); cand_xyz(:,:,i1) = cand_xyz(:,:,i2); cand_xyz(:,:,i2) = t_xyz
+    deallocate(t_xyz)
+end subroutine swap_cand
+
+end subroutine symm_geom_to_PG
 
 
 !!---------- Determine irreducible representation of orbitals (basis/coefficient-space approach)
@@ -4466,7 +5190,7 @@ do while(.true.)
 		end if
 
 	else if (isel==2) then
-		call prompt_purity_tol(pur_tol,iok)
+		call sym_prompt_purity_tol("orbital",pur_tol,iok)
 		if (iok==0) cycle
 		last_pur_tol=pur_tol
 		call ensure_engine_ready
@@ -4491,30 +5215,8 @@ do while(.true.)
 		call inspect_single_orbital
 
 	else if (isel==5) then
-		write(*,*)
-		write(*,"(a,f9.5,' A, point group: ',a)") " Current geometry tolerance:",geom_tol,trim(info_full%pg_label)
-		write(*,*) "Input geometry tolerance in Angstrom, or choose a preset:"
-		write(*,*) "  1: Tight (0.002 A)   2: Normal (0.01 A)   3: Loose (0.05 A)   4: Very loose (0.2 A)"
-		write(*,*) "  (Or input a positive floating-point value directly, e.g. 0.03)"
-		read(*,*,iostat=ierr) valtmp
-		if (ierr==0.and.abs(valtmp)<1D-12) then
-			cycle
-		else if (ierr/=0.or.valtmp<=0D0) then
-			write(*,*) "Invalid input, tolerance unchanged"
-		else
-			if (abs(valtmp-1D0)<1D-12) then
-				geom_tol=0.002D0
-			else if (abs(valtmp-2D0)<1D-12) then
-				geom_tol=0.01D0
-			else if (abs(valtmp-3D0)<1D-12) then
-				geom_tol=0.05D0
-			else if (abs(valtmp-4D0)<1D-12) then
-				geom_tol=0.2D0
-			else
-				geom_tol=valtmp
-			end if
-			call refresh_symmetry_group
-		end if
+		call sym_prompt_geom_tol(geom_tol,info_full%pg_label,iok)
+		if (iok==1) call refresh_symmetry_group
 
 	else if (isel==6) then
 		iabelian=1-iabelian
@@ -4668,93 +5370,27 @@ end subroutine
 
 subroutine build_eff_group(info_act)
 	type(sym_info_t),intent(in) :: info_act
-	integer :: g,ir,k,m,a_i,b_i,n_ord,nrot_kh,nleb
-	real*8 :: ez(3),ey(3),R_sv0(3,3),ang,w_th(8),th
-	real*8 :: lx(74),ly(74),lz(74),lw(74),nvec(3),R_tmp(3,3),chi_l,w_ab
-	character(len=4),parameter :: lin_g(8)=(/ "SGg+","SGg-","PIg ","DLg ","PHg ","GMg ","Hg  ","Ig  " /)
-	character(len=4),parameter :: lin_u(8)=(/ "SGu+","SGu-","PIu ","DLu ","PHu ","GMu ","Hu  ","Iu  " /)
-	character(len=4),parameter :: lin_c(8)=(/ "SG+ ","SG- ","PI  ","DL  ","PH  ","GM  ","H   ","I   " /)
+	type(sym_eff_group_t) :: eff_tmp
+	integer :: g,ir,k,a_i,b_i,nrot_kh,nleb
+	real*8 :: w_th(8),th,lx(74),ly(74),lz(74),lw(74),nvec(3),R_tmp(3,3),chi_l,w_ab
 	character(len=4),parameter :: kh_g(7)=(/ "Sg  ","Pg  ","Dg  ","Fg  ","Gg  ","Hg  ","Ig  " /)
 	character(len=4),parameter :: kh_u(7)=(/ "Su  ","Pu  ","Du  ","Fu  ","Gu  ","Hu  ","Iu  " /)
 
 	is_kh=.false.
-	if (info_act%group_order>0) then
-		eff_nops=info_act%nops
-		eff_nirrep=info_act%chartab%nirrep
+	if (info_act%pg_family/=PG_FAM_KH) then
+		call sym_build_eff_group(info_act,eff_tmp,6)
+		eff_nops=eff_tmp%nops
+		eff_nirrep=eff_tmp%nirrep
 		allocate(eff_R(3,3,eff_nops),eff_perm(ncenter,eff_nops))
 		allocate(eff_lab(eff_nirrep),eff_proj(eff_nirrep),eff_chi(eff_nirrep,eff_nops))
-		do g=1,eff_nops
-			eff_R(:,:,g)=info_act%ops(g)%R
-			eff_perm(:,g)=info_act%ops(g)%perm(:)
-			do ir=1,eff_nirrep
-				eff_chi(ir,g)=info_act%chartab%chi(ir,info_act%ops(g)%class_id)
-			end do
-		end do
+		eff_R=eff_tmp%R
+		eff_perm=eff_tmp%perm
+		eff_proj=eff_tmp%proj
+		eff_chi=eff_tmp%chi
 		do ir=1,eff_nirrep
-			eff_lab(ir)=adjustl(info_act%chartab%irrep_label(ir))
-			eff_proj(ir)=info_act%chartab%proj_factor(ir)
+			eff_lab(ir)=adjustl(eff_tmp%irrep_label(ir)(1:4))
 		end do
-	else if (info_act%pg_family==PG_FAM_CINFV.or.info_act%pg_family==PG_FAM_DINFH) then
-		n_ord=13 !Exact C13v (or C13v x Ci) avoids aliasing up to |Lambda|=6
-		ez=info_act%axes(:,3)
-		ey=info_act%axes(:,2)
-		R_sv0=sym_reflmat_normal(ey)
-		if (info_act%pg_family==PG_FAM_CINFV) then
-			eff_nops=2*n_ord
-			eff_nirrep=8
-		else
-			eff_nops=4*n_ord
-			eff_nirrep=16
-		end if
-		allocate(eff_R(3,3,eff_nops),eff_perm(ncenter,eff_nops))
-		allocate(eff_lab(eff_nirrep),eff_proj(eff_nirrep),eff_chi(eff_nirrep,eff_nops))
-		eff_chi=0D0
-		do k=1,n_ord
-			ang=2D0*pi*dble(k-1)/dble(n_ord)
-			eff_R(:,:,k)=sym_rotmat_axis(ez,ang)
-			eff_R(:,:,n_ord+k)=matmul(eff_R(:,:,k),R_sv0)
-			do ir=1,ncenter
-				eff_perm(ir,k)=ir
-				eff_perm(ir,n_ord+k)=ir
-			end do
-		end do
-		if (info_act%pg_family==PG_FAM_CINFV) then
-			eff_lab=lin_c
-			eff_proj(1:2)=1D0/dble(eff_nops)
-			eff_proj(3:8)=2D0/dble(eff_nops)
-			eff_chi(1,1:eff_nops)=1D0
-			eff_chi(2,1:n_ord)=1D0
-			eff_chi(2,n_ord+1:eff_nops)=-1D0
-			do m=1,6
-				do k=1,n_ord
-					ang=2D0*pi*dble(m*(k-1))/dble(n_ord)
-					eff_chi(2+m,k)=2D0*cos(ang)
-				end do
-			end do
-		else
-			do k=1,2*n_ord
-				eff_R(:,:,2*n_ord+k)=-eff_R(:,:,k)
-				eff_perm(:,2*n_ord+k)=info_act%ops(2)%perm(:)
-			end do
-			eff_lab(1:8)=lin_g
-			eff_lab(9:16)=lin_u
-			eff_proj(1:2)=1D0/dble(eff_nops)
-			eff_proj(3:8)=2D0/dble(eff_nops)
-			eff_proj(9:10)=1D0/dble(eff_nops)
-			eff_proj(11:16)=2D0/dble(eff_nops)
-			eff_chi(1,1:2*n_ord)=1D0
-			eff_chi(2,1:n_ord)=1D0
-			eff_chi(2,n_ord+1:2*n_ord)=-1D0
-			do m=1,6
-				do k=1,n_ord
-					ang=2D0*pi*dble(m*(k-1))/dble(n_ord)
-					eff_chi(2+m,k)=2D0*cos(ang)
-				end do
-			end do
-			eff_chi(1:8,2*n_ord+1:eff_nops)=eff_chi(1:8,1:2*n_ord)
-			eff_chi(9:16,1:2*n_ord)=eff_chi(1:8,1:2*n_ord)
-			eff_chi(9:16,2*n_ord+1:eff_nops)=-eff_chi(1:8,1:2*n_ord)
-		end if
+		call sym_free_eff_group(eff_tmp)
 	else !PG_FAM_KH (single atom)
 		is_kh=.true.
 		call LD0074(lx,ly,lz,lw,nleb)
@@ -5169,21 +5805,7 @@ subroutine get_dom_irrep(iorb,pur_thr,lab,pct,ir_best)
 	character(len=4),intent(out) :: lab
 	real*8,intent(out) :: pct
 	integer,intent(out) :: ir_best
-	real*8 :: wsum
-	wsum=sum(max(orb_w(:,iorb),0D0))
-	if (wsum<=1D-8) then
-		lab="?"
-		pct=0D0
-		ir_best=1
-		return
-	end if
-	ir_best=maxloc(orb_w(:,iorb),dim=1)
-	pct=100D0*max(orb_w(ir_best,iorb),0D0)/wsum
-	if (pct+1D-6>=pur_thr) then
-		lab=eff_lab(ir_best)
-	else
-		lab="?"
-	end if
+	call sym_dom_irrep(eff_nirrep,orb_w(:,iorb),eff_lab,pur_thr,lab,pct,ir_best)
 end subroutine
 
 subroutine print_irrep_table(iunit,from_mem,pur_thr)
@@ -5335,39 +5957,6 @@ subroutine write_count_line(iunit,prefix,nlab,labs,cnt,has_unk,unk)
 		if (unk>0) write(iunit,"(' ',i0,'?')",advance="no") unk
 	end if
 	write(iunit,*)
-end subroutine
-
-subroutine prompt_purity_tol(tol_pct,ok)
-	real*8,intent(out) :: tol_pct
-	integer,intent(out) :: ok
-	real*8 :: v
-	integer :: ios
-	ok=0
-	write(*,*)
-	write(*,*) "Select orbital irrep purity tolerance (%):"
-	write(*,*) "  1: Tight (99%)    2: Normal (90%)    3: Loose (75%)    0: Cancel"
-	write(*,*) "  Or input a custom percentage directly (e.g. 85, or 0.85):"
-	read(*,*,iostat=ios) v
-	if (ios/=0) then
-		write(*,*) "Invalid input!"
-		return
-	end if
-	if (abs(v)<1D-12) return
-	if (abs(v-1D0)<1D-12) then
-		tol_pct=99D0
-	else if (abs(v-2D0)<1D-12) then
-		tol_pct=90D0
-	else if (abs(v-3D0)<1D-12) then
-		tol_pct=75D0
-	else
-		if (v>0D0.and.v<1D0) v=v*100D0
-		if (v<=0D0.or.v>100D0) then
-			write(*,*) "Error: Purity tolerance must be within (0, 100]!"
-			return
-		end if
-		tol_pct=v
-	end if
-	ok=1
 end subroutine
 
 subroutine store_irrep_range(mask,pur_thr)
@@ -5836,3 +6425,1633 @@ real*8 function signed_det(mat_in,n)
 end function
 
 end subroutine
+
+
+!-------------------------------------------------------------------------------
+! Shared interactive tolerance prompt helpers (used by det_orb_irrep & det_vib_irrep)
+!-------------------------------------------------------------------------------
+subroutine sym_prompt_purity_tol(kind_str, tol_pct, ok)
+  use symmetry, only: sym_wp
+  implicit none
+  character(len=*), intent(in)  :: kind_str
+  real(sym_wp),     intent(out) :: tol_pct
+  integer,          intent(out) :: ok
+
+  real(sym_wp) :: v
+  integer :: ios
+
+  ok = 0
+  tol_pct = 90.0d0
+  write(*, *)
+  write(*, '(a,a,a)') ' Select ', trim(kind_str), ' IRREP purity threshold (%):'
+  write(*, '(a)')     '   1: Tight (99%)    2: Normal (90%)    3: Loose (75%)    0: Cancel'
+  write(*, '(a)')     '   Or input a custom percentage directly (e.g. 85, or 0.85):'
+  read(*, *, iostat=ios) v
+  if (ios /= 0) then
+    write(*, '(a)') ' Invalid input!'
+    return
+  end if
+  if (abs(v) < 1.0d-12) return
+  if (abs(v - 1.0d0) < 1.0d-12) then
+    tol_pct = 99.0d0
+  else if (abs(v - 2.0d0) < 1.0d-12) then
+    tol_pct = 90.0d0
+  else if (abs(v - 3.0d0) < 1.0d-12) then
+    tol_pct = 75.0d0
+  else
+    if (v > 0.0d0 .and. v < 1.0d0) v = v * 100.0d0
+    if (v <= 0.0d0 .or. v > 100.0d0) then
+      write(*, '(a)') ' Error: Purity threshold must be within (0, 100]!'
+      return
+    end if
+    tol_pct = v
+  end if
+  ok = 1
+end subroutine sym_prompt_purity_tol
+
+
+subroutine sym_prompt_geom_tol(geom_tol, cur_pg, changed)
+  use symmetry, only: sym_wp
+  implicit none
+  real(sym_wp),     intent(inout) :: geom_tol
+  character(len=*), intent(in)    :: cur_pg
+  integer,          intent(out)   :: changed
+
+  real(sym_wp) :: valtmp
+  integer :: ios
+
+  changed = 0
+  write(*, *)
+  write(*, '(a,f9.5,a,a)') ' Current geometry tolerance: ', geom_tol, ' A, point group: ', trim(cur_pg)
+  write(*, '(a)') ' Input geometry tolerance in Angstrom, or choose a preset (0: Cancel):'
+  write(*, '(a)') '   1: Tight (0.002 A)   2: Normal (0.01 A)   3: Loose (0.05 A)   4: Very loose (0.2 A)'
+  write(*, '(a)') '   (Or input a positive floating-point value directly, e.g. 0.03)'
+  read(*, *, iostat=ios) valtmp
+  if (ios == 0 .and. abs(valtmp) < 1.0d-12) then
+    return
+  else if (ios /= 0 .or. valtmp <= 0.0d0) then
+    write(*, '(a)') ' Invalid input, tolerance unchanged'
+    return
+  end if
+  if (abs(valtmp - 1.0d0) < 1.0d-12) then
+    geom_tol = 0.002d0
+  else if (abs(valtmp - 2.0d0) < 1.0d-12) then
+    geom_tol = 0.01d0
+  else if (abs(valtmp - 3.0d0) < 1.0d-12) then
+    geom_tol = 0.05d0
+  else if (abs(valtmp - 4.0d0) < 1.0d-12) then
+    geom_tol = 0.2d0
+  else
+    geom_tol = valtmp
+  end if
+  changed = 1
+end subroutine sym_prompt_geom_tol
+
+
+!===============================================================================
+! Subroutine: det_vib_irrep
+!
+! Purpose:
+!   Determines irreducible representations (irreps) of vibrational normal modes
+!   from vibrational displacement coordinates loaded from:
+!     - Molden vibrational files (.molden from Multiwfn 300-10, CP2K .mol,
+!       or general Molden files from other quantum chemistry / MD codes)
+!     - Gaussian output files of freq or opt+freq tasks (standard & HPModes)
+!     - ORCA output files of freq or opt+freq tasks (with or without UseSym)
+!     - xTB frequency output files (g98.out / g98_canmode.out / g98_locmode.out,
+!       or auto-locating/prompting for g98.out from xTB stdout / vibspectrum)
+!   Callable directly from main function 300 (subfunction 14) without "use symmetry".
+!===============================================================================
+subroutine det_vib_irrep
+  use defvar
+  use util
+  use symmetry
+  implicit none
+
+  integer :: natoms, nmode, nimag, ierr, isel, iok, iabelian, iuse_iso, imasswei
+  logical :: has_isotopes, is_abel_act, file_exists
+  real(sym_wp) :: geom_tol, pur_tol
+  character(len=300) :: src_desc
+  integer,          allocatable :: atnum(:), sym_tag(:)
+  real(sym_wp),     allocatable :: coord_ang(:,:), masses(:), freqs(:), mode_vec(:,:,:), vib_w(:,:)
+  type(sym_info_t)      :: info_full, info_sub
+  type(sym_eff_group_t) :: eff
+
+  if (len_trim(filename) == 0) then
+    write(*, '(/,a)') ' Error: No input file has been loaded!'
+    return
+  end if
+  inquire(file=trim(filename), exist=file_exists)
+  if (.not. file_exists) then
+    write(*, '(/,a,a)') ' Error: Cannot find loaded input file: ', trim(filename)
+    return
+  end if
+
+  call vib_load_file(trim(filename), natoms, atnum, coord_ang, masses, &
+                     has_isotopes, nmode, freqs, mode_vec, src_desc, ierr)
+  if (ierr /= 0 .or. natoms < 2 .or. nmode < 1) then
+    if (ierr == 0 .and. natoms < 2) then
+      write(*, '(/,a)') ' Error: At least 2 atoms are required for vibrational symmetry analysis!'
+    else if (ierr == 0 .and. nmode < 1) then
+      write(*, '(/,a)') ' Error: No vibrational modes were found in the loaded file!'
+    end if
+    call cleanup_vib_all()
+    return
+  end if
+
+  nimag = count(freqs < -1.0d-4)
+  write(*, *)
+  write(*, '(a,a)') ' Source: ', trim(src_desc)
+  write(*, '(a,i0,a,i0)', advance='no') ' Loaded ', nmode, ' vibrational modes for ', natoms
+  if (nimag > 0) then
+    write(*, '(a,i0,a)') ' atoms (', nimag, ' imaginary)'
+  else
+    write(*, '(a)') ' atoms'
+  end if
+  if (has_isotopes) then
+    write(*, '(a)') ' Note: Isotopic mass differences detected; isotopes are distinguished in symmetry detection'
+  end if
+
+  allocate(sym_tag(natoms))
+  geom_tol = 0.01d0
+  pur_tol = 90.0d0
+  iabelian = 0
+  iuse_iso = 1
+  imasswei = 1
+
+  call refresh_vib_symmetry()
+
+  do while (.true.)
+    write(*, *)
+    call menutitle("Determine Irreducible Representations of Vibrational Modes", 10, 1)
+    if (is_abel_act) then
+      write(*, '(a,a,a,a,a,f9.5,a,f8.4,a)') ' Active group: ', trim(get_act_pg()), &
+        ' (Abelian subgroup of ', trim(info_full%pg_label), '),  Max err: ', &
+        get_act_err(), ' A  (tol = ', geom_tol, ' A)'
+    else
+      write(*, '(a,a,a,f9.5,a,f8.4,a)') ' Active group: ', trim(get_act_pg()), &
+        ',  Max sym err: ', get_act_err(), ' A  (tol = ', geom_tol, ' A)'
+    end if
+    write(*, '(a,i0,a,f5.1,a)') ' Vibrational modes: ', nmode, '   Purity threshold: ', pur_tol, '%'
+    write(*, '(a)') ' 0 Return'
+    write(*, '(a)') ' 1 Print frequencies and IRREPs on screen'
+    write(*, '(a)') ' 2 Export frequencies and IRREPs to vibirrep.txt in current folder'
+    write(*, '(a)') ' 3 Inspect detailed IRREP decomposition of a specific vibrational mode'
+    write(*, '(a,f5.1,a)') ' 4 Set purity threshold for IRREP assignment, current: ', pur_tol, '%'
+    write(*, '(a,f8.4,a)') ' 5 Set geometry tolerance for point-group detection, current: ', geom_tol, ' A'
+    if (iabelian == 0) then
+      write(*, '(a)') ' 6 Switch to largest Abelian subgroup (currently using full point group)'
+    else
+      write(*, '(a)') ' 6 Switch to full point group (currently using largest Abelian subgroup)'
+    end if
+    if (imasswei == 1) then
+      write(*, '(a)') ' 7 Toggle mass-weighted inner product for purity, current: Yes (mass-weighted)'
+    else
+      write(*, '(a)') ' 7 Toggle mass-weighted inner product for purity, current: No (unweighted Cartesian)'
+    end if
+    if (has_isotopes) then
+      if (iuse_iso == 1) then
+        write(*, '(a)') ' 8 Toggle distinguishing isotopes in symmetry detection, current: Yes'
+      else
+        write(*, '(a)') ' 8 Toggle distinguishing isotopes in symmetry detection, current: No'
+      end if
+    end if
+
+    read(*, *, iostat=ierr) isel
+    if (ierr < 0) exit
+    if (ierr > 0) cycle
+
+    if (isel == 0) then
+      exit
+    else if (isel == 1) then
+      write(*, *)
+      call print_vib_header(6)
+      call print_vib_table(6)
+    else if (isel == 2) then
+      open(10, file='vibirrep.txt', status='replace', iostat=ierr)
+      if (ierr /= 0) then
+        write(*, '(a)') ' Error: Failed to create vibirrep.txt in current folder!'
+      else
+        call print_vib_header(10)
+        call print_vib_table(10)
+        close(10)
+        write(*, '(a)') ' Done! Vibrational frequencies and IRREPs have been exported to vibirrep.txt in current folder'
+      end if
+    else if (isel == 3) then
+      call inspect_single_vib_mode()
+    else if (isel == 4) then
+      call sym_prompt_purity_tol('vibrational mode', pur_tol, iok)
+    else if (isel == 5) then
+      call sym_prompt_geom_tol(geom_tol, info_full%pg_label, iok)
+      if (iok == 1) call refresh_vib_symmetry()
+    else if (isel == 6) then
+      iabelian = 1 - iabelian
+      call refresh_vib_symmetry()
+      if (iabelian == 1 .and. (.not. is_abel_act)) then
+        write(*, '(a,a,a)') ' Note: ', trim(info_full%pg_label), &
+          ' is already an Abelian group with 1D real IRREPs'
+      end if
+    else if (isel == 7) then
+      imasswei = 1 - imasswei
+      call recompute_vib_weights()
+    else if (isel == 8 .and. has_isotopes) then
+      iuse_iso = 1 - iuse_iso
+      call refresh_vib_symmetry()
+    end if
+  end do
+
+  call cleanup_vib_all()
+  return
+
+contains
+
+  character(len=5) function get_act_pg()
+    if (is_abel_act) then
+      get_act_pg = info_sub%pg_label
+    else
+      get_act_pg = info_full%pg_label
+    end if
+  end function get_act_pg
+
+  real(sym_wp) function get_act_err()
+    if (is_abel_act) then
+      get_act_err = info_sub%max_sym_err
+    else
+      get_act_err = info_full%max_sym_err
+    end if
+  end function get_act_err
+
+  subroutine cleanup_vib_all()
+    call sym_free_eff_group(eff)
+    call sym_free(info_full)
+    call sym_free(info_sub)
+    if (allocated(atnum))     deallocate(atnum)
+    if (allocated(sym_tag))   deallocate(sym_tag)
+    if (allocated(coord_ang)) deallocate(coord_ang)
+    if (allocated(masses))    deallocate(masses)
+    if (allocated(freqs))     deallocate(freqs)
+    if (allocated(mode_vec))  deallocate(mode_vec)
+    if (allocated(vib_w))     deallocate(vib_w)
+  end subroutine cleanup_vib_all
+
+  subroutine refresh_vib_symmetry()
+    type(sym_info_t) :: info_probe
+    integer :: i_a, ierr_s
+
+    if (has_isotopes .and. iuse_iso == 1) then
+      do i_a = 1, natoms
+        sym_tag(i_a) = atnum(i_a) * 10000 + nint(masses(i_a) * 10.0d0)
+      end do
+    else
+      sym_tag = atnum
+    end if
+
+    call sym_free_eff_group(eff)
+    call sym_free(info_full)
+    call sym_free(info_sub)
+    call sym_analyze(natoms, sym_tag, coord_ang, geom_tol, info_full, ierr_s)
+    is_abel_act = .false.
+    if (iabelian == 1) then
+      call sym_get_abelian_subgroup(info_full, sym_tag, coord_ang, info_sub)
+      if (trim(info_sub%pg_label) /= trim(info_full%pg_label)) is_abel_act = .true.
+    end if
+
+    if (is_abel_act) then
+      call sym_build_eff_group(info_sub, eff, 1)
+    else
+      call sym_build_eff_group(info_full, eff, 1)
+    end if
+    call recompute_vib_weights()
+
+    if (info_full%pg_family == PG_FAM_C1 .and. geom_tol < 0.05d0 - 1.0d-9) then
+      call sym_analyze(natoms, sym_tag, coord_ang, 0.05d0, info_probe, ierr_s)
+      if (ierr_s == 0 .and. info_probe%pg_family /= PG_FAM_C1) then
+        write(*, '(a,a,a,f8.5,a)') ' Tip: Approximate ', trim(info_probe%pg_label), &
+          ' symmetry exists (max err = ', info_probe%max_sym_err, &
+          ' A); use option 5 to loosen geometry tolerance'
+      end if
+      call sym_free(info_probe)
+    end if
+  end subroutine refresh_vib_symmetry
+
+  subroutine recompute_vib_weights()
+    if (allocated(vib_w)) deallocate(vib_w)
+    if (eff%nirrep < 1 .or. nmode < 1) return
+    allocate(vib_w(eff%nirrep, nmode))
+    if (imasswei == 1) then
+      call sym_project_vib_modes(eff, natoms, nmode, mode_vec, vib_w, masses)
+    else
+      call sym_project_vib_modes(eff, natoms, nmode, mode_vec, vib_w)
+    end if
+  end subroutine recompute_vib_weights
+
+  subroutine print_vib_header(iu)
+    integer, intent(in) :: iu
+    write(iu, '(a,a)') ' Input file: ', trim(filename)
+    write(iu, '(a,a)') ' Source: ', trim(src_desc)
+    if (is_abel_act) then
+      write(iu, '(a,a,a,a,a,f9.5,a,f8.4,a)') ' Active group: ', trim(get_act_pg()), &
+        ' (Abelian subgroup of ', trim(info_full%pg_label), ')  (Max sym err = ', &
+        get_act_err(), ' A, geom tol = ', geom_tol, ' A)'
+    else
+      write(iu, '(a,a,a,f9.5,a,f8.4,a)') ' Active group: ', trim(get_act_pg()), &
+        '  (Max sym err = ', get_act_err(), ' A, geom tol = ', geom_tol, ' A)'
+    end if
+    write(iu, '(a,f6.2,a)') ' Purity threshold: ', pur_tol, '%'
+    write(iu, *)
+  end subroutine print_vib_header
+
+  subroutine print_vib_table(iu)
+    integer, intent(in) :: iu
+    integer :: im, ir, ir_best, ir2, n_unk
+    integer, allocatable :: cnt(:)
+    real(sym_wp) :: pct, pct2, wsum
+    character(len=6)  :: lab, purstr, pct2str
+    character(len=50) :: extrastr
+    logical :: can_gamma, has_degen, first_term
+
+    if (eff%nirrep < 1 .or. (.not. allocated(vib_w))) then
+      write(iu, '(a)') ' Error: Symmetry projection data is unavailable!'
+      return
+    end if
+
+    allocate(cnt(eff%nirrep))
+    cnt = 0
+    n_unk = 0
+
+    write(iu, '(1x,a5,2x,a12,3x,a6,2x,a6,2x,a)') 'Mode', 'Freq(cm^-1)', 'IRREP ', 'Purity', 'Details'
+    write(iu, '(1x,a)') repeat('-', 64)
+
+    do im = 1, nmode
+      extrastr = ' '
+      call sym_dom_irrep(eff%nirrep, vib_w(:, im), eff%irrep_label, pur_tol, lab, pct, ir_best)
+      wsum = sum(max(vib_w(:, im), 0.0d0))
+      if (wsum <= 1.0d-8) then
+        purstr = '   N/A'
+        extrastr = '(zero displacement vector)'
+        n_unk = n_unk + 1
+      else
+        write(purstr, '(f5.1,"%")') pct
+        if (eff%nirrep > 1) then
+          ir2 = maxloc(vib_w(:, im), dim=1, mask=(/(ir /= ir_best, ir = 1, eff%nirrep)/))
+          pct2 = 100.0d0 * max(vib_w(ir2, im), 0.0d0) / wsum
+          if (trim(lab) == '?') then
+            if (pct2 >= 0.5d0) then
+              write(pct2str, '(f5.1,"%")') pct2
+              extrastr = '(1st: ' // trim(eff%irrep_label(ir_best)) // ' ' // trim(adjustl(purstr)) // &
+                         ', 2nd: ' // trim(eff%irrep_label(ir2)) // ' ' // trim(adjustl(pct2str)) // ')'
+            else
+              extrastr = '(1st: ' // trim(eff%irrep_label(ir_best)) // ' ' // trim(adjustl(purstr)) // ')'
+            end if
+          else if (pct < 99.0d0 .and. pct2 >= 0.5d0) then
+            write(pct2str, '(f5.1,"%")') pct2
+            extrastr = '(2nd: ' // trim(eff%irrep_label(ir2)) // ' ' // trim(adjustl(pct2str)) // ')'
+          end if
+        end if
+        if (trim(lab) == '?') then
+          n_unk = n_unk + 1
+        else
+          cnt(ir_best) = cnt(ir_best) + 1
+        end if
+      end if
+
+      write(iu, '(1x,i5,2x,f12.4,3x,a6,2x,a6,2x,a)') &
+        im, freqs(im), adjustl(lab), purstr, trim(extrastr)
+    end do
+
+    write(iu, *)
+    write(iu, '(a,i0,a)') ' Mode count per IRREP (total = ', nmode, '):'
+    write(iu, '(a)', advance='no') '  '
+    do ir = 1, eff%nirrep
+      if (cnt(ir) > 0) write(iu, '(" ",i0,a)', advance='no') cnt(ir), trim(eff%irrep_label(ir))
+    end do
+    if (n_unk > 0) write(iu, '(" ",i0,"?")', advance='no') n_unk
+    write(iu, *)
+
+    ! Print spectroscopic irreducible representation sum Gamma_vib when degenerate irreps exist
+    has_degen = any(eff%irrep_dim > 1 .and. cnt > 0)
+    can_gamma = (n_unk == 0)
+    if (can_gamma) then
+      do ir = 1, eff%nirrep
+        if (mod(cnt(ir), eff%irrep_dim(ir)) /= 0) can_gamma = .false.
+      end do
+    end if
+    if (has_degen .and. can_gamma) then
+      write(iu, '(a)') ' Vibrational representation (Gamma_vib):'
+      write(iu, '(a)', advance='no') '   '
+      first_term = .true.
+      do ir = 1, eff%nirrep
+        if (cnt(ir) <= 0) cycle
+        if (.not. first_term) write(iu, '(a)', advance='no') ' + '
+        first_term = .false.
+        if (cnt(ir) / eff%irrep_dim(ir) == 1) then
+          write(iu, '(a)', advance='no') trim(eff%irrep_label(ir))
+        else
+          write(iu, '(i0,a)', advance='no') cnt(ir) / eff%irrep_dim(ir), trim(eff%irrep_label(ir))
+        end if
+      end do
+      write(iu, *)
+    end if
+
+    deallocate(cnt)
+  end subroutine print_vib_table
+
+  subroutine inspect_single_vib_mode()
+    integer :: im, ios, ir, k, itmp, ir_best
+    integer,      allocatable :: idx_srt(:)
+    real(sym_wp), allocatable :: wpct(:)
+    real(sym_wp) :: wsum, pct
+    character(len=6) :: lab_pre
+    real(sym_wp), parameter :: thr_pre(5) = (/ 99.0d0, 95.0d0, 90.0d0, 75.0d0, 50.0d0 /)
+
+    write(*, *)
+    write(*, '(a,i0,a)') ' Input vibrational mode index (1 to ', nmode, '):'
+    read(*, *, iostat=ios) im
+    if (ios /= 0 .or. im < 1 .or. im > nmode) then
+      write(*, '(a)') ' Error: Invalid mode index!'
+      return
+    end if
+    if (eff%nirrep < 1 .or. (.not. allocated(vib_w))) return
+
+    wsum = sum(max(vib_w(:, im), 0.0d0))
+    if (wsum <= 1.0d-8) then
+      write(*, '(/,a,i0,a)') ' Mode ', im, ' has zero displacement norm!'
+      return
+    end if
+
+    allocate(wpct(eff%nirrep), idx_srt(eff%nirrep))
+    wpct = 100.0d0 * max(vib_w(:, im), 0.0d0) / wsum
+    do ir = 1, eff%nirrep
+      idx_srt(ir) = ir
+    end do
+    do ir = 1, eff%nirrep - 1
+      do k = ir + 1, eff%nirrep
+        if (wpct(idx_srt(k)) > wpct(idx_srt(ir))) then
+          itmp = idx_srt(ir); idx_srt(ir) = idx_srt(k); idx_srt(k) = itmp
+        end if
+      end do
+    end do
+
+    write(*, *)
+    write(*, '(a,i0,a,f12.4,a)') ' Mode ', im, '   Freq: ', freqs(im), ' cm^-1'
+    write(*, '(a,a,a)') ' IRREP decomposition under ', trim(get_act_pg()), ':'
+    do k = 1, eff%nirrep
+      ir = idx_srt(k)
+      if (wpct(ir) >= 0.05d0 .or. k == 1) then
+        write(*, '(3x,a6," : ",f7.2,"%")') adjustl(eff%irrep_label(ir)), wpct(ir)
+      end if
+    end do
+    write(*, *)
+    write(*, '(a)') ' Assigned IRREP at different purity thresholds:'
+    do k = 1, 5
+      call sym_dom_irrep(eff%nirrep, vib_w(:, im), eff%irrep_label, thr_pre(k), lab_pre, pct, ir_best)
+      write(*, '(3x,"Purity >=",f5.1,"%  ->  ",a6," (",f6.2,"%)")') thr_pre(k), adjustl(lab_pre), pct
+    end do
+
+    deallocate(wpct, idx_srt)
+  end subroutine inspect_single_vib_mode
+
+  !-----------------------------------------------------------------------------
+  ! Dispatcher: auto-detect and load vibrational modes from Molden, Gaussian,
+  !             ORCA, or xTB (g98.out, or xTB stdout / vibspectrum -> g98.out)
+  !-----------------------------------------------------------------------------
+  subroutine vib_load_file(fname, nat, z_out, xyz_out, m_out, has_iso, nmd, frq_out, vec_out, desc, stat)
+    character(len=*),          intent(in)  :: fname
+    integer,                   intent(out) :: nat, nmd, stat
+    integer,      allocatable, intent(out) :: z_out(:)
+    real(sym_wp), allocatable, intent(out) :: xyz_out(:,:), m_out(:), frq_out(:), vec_out(:,:,:)
+    logical,                   intent(out) :: has_iso
+    character(len=*),          intent(out) :: desc
+
+    integer :: iline, ios, iprog, i_a, j_a, iok_g98
+    logical :: is_molden, is_vibspec
+    character(len=256) :: line, lcl, g98_path
+
+    nat = 0; nmd = 0; stat = 1; has_iso = .false.; desc = ' '
+
+    ! Check for Molden header or xTB vibspectrum header in first 200 lines
+    is_molden = .false.
+    is_vibspec = .false.
+    open(10, file=fname, status='old', action='read', iostat=ios)
+    if (ios /= 0) then
+      write(*, '(/,a,a)') ' Error: Cannot open file ', trim(fname)
+      return
+    end if
+    do iline = 1, 200
+      read(10, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      call str_to_lower(line, lcl)
+      if (index(lcl, '[molden format]') /= 0) then
+        is_molden = .true.
+        exit
+      else if (iline <= 100 .and. index(lcl, '$vibrational spectrum') /= 0) then
+        is_vibspec = .true.
+      end if
+    end do
+    close(10)
+
+    if (is_molden) then
+      call vib_load_molden(fname, nat, z_out, xyz_out, m_out, nmd, frq_out, vec_out, desc, stat)
+    else
+      open(10, file=fname, status='old', action='read', iostat=ios)
+      if (ios /= 0) return
+      call outputprog(10, iprog)
+      close(10)
+      if (iprog == 1) then
+        ! Handles both Gaussian output and xTB g98.out / g98_canmode.out / g98_locmode.out
+        call vib_load_gaussian(fname, nat, z_out, xyz_out, m_out, nmd, frq_out, vec_out, desc, stat)
+      else if (iprog == 2) then
+        call vib_load_orca(fname, nat, z_out, xyz_out, m_out, nmd, frq_out, vec_out, desc, stat)
+      else if (iprog == 6 .or. is_vibspec) then
+        call vib_resolve_xtb_g98(fname, is_vibspec, g98_path, iok_g98)
+        if (iok_g98 /= 1) then
+          stat = 1
+          return
+        end if
+        call vib_load_gaussian(trim(g98_path), nat, z_out, xyz_out, m_out, nmd, frq_out, vec_out, desc, stat)
+        if (stat == 0) desc = trim(desc) // ' [from ' // trim(g98_path) // ']'
+      else
+        write(*, '(/,a)') ' Error: Unsupported input file format for vibrational IRREP analysis!'
+        write(*, '(a)')   ' Supported files: Molden (.molden / CP2K .mol), Gaussian (.out/.log), ORCA (.out), xTB (g98.out)'
+        stat = 1
+        return
+      end if
+    end if
+
+    if (stat /= 0 .or. nat < 1) return
+
+    ! Detect whether any atoms of the same element carry distinct isotopic masses
+    has_iso = .false.
+    do i_a = 1, nat - 1
+      do j_a = i_a + 1, nat
+        if (z_out(i_a) == z_out(j_a) .and. abs(m_out(i_a) - m_out(j_a)) > 0.05d0) then
+          has_iso = .true.
+          exit
+        end if
+      end do
+      if (has_iso) exit
+    end do
+  end subroutine vib_load_file
+
+  !-----------------------------------------------------------------------------
+  ! Locate xTB g98.out when the user loaded xTB stdout or vibspectrum
+  !-----------------------------------------------------------------------------
+  subroutine vib_resolve_xtb_g98(fname, is_vibspec, g98_path, iok)
+    character(len=*), intent(in)  :: fname
+    logical,          intent(in)  :: is_vibspec
+    character(len=*), intent(out) :: g98_path
+    integer,          intent(out) :: iok
+
+    integer :: islash, ios, nlen
+    logical :: has_g98
+
+    iok = 0
+    g98_path = ' '
+    write(*, *)
+    if (is_vibspec) then
+      write(*, '(a)') ' Note: xTB vibspectrum file does not contain geometry or normal-mode displacement vectors.'
+    else
+      write(*, '(a)') ' Note: xTB standard output does not contain normal-mode displacement vectors.'
+    end if
+
+    ! First try sibling g98.out in the same directory as fname
+    islash = max(index(trim(fname), '/', back=.true.), index(trim(fname), achar(92), back=.true.))
+    if (islash > 0) then
+      g98_path = fname(1:islash) // 'g98.out'
+    else
+      g98_path = 'g98.out'
+    end if
+    inquire(file=trim(g98_path), exist=has_g98)
+    if (has_g98) then
+      write(*, '(a,a)') ' Automatically loading geometry and normal modes from sibling file: ', trim(g98_path)
+      iok = 1
+      return
+    end if
+
+    write(*, '(a)') ' Cannot find g98.out in the same folder.'
+    write(*, '(a)') ' Input path of the g98.out file outputted by xTB (e.g. D:' // achar(92) // 'g98.out), or press ENTER to return:'
+    do
+      read(*, '(a)', iostat=ios) g98_path
+      if (ios /= 0) return
+      g98_path = adjustl(g98_path)
+      nlen = len_trim(g98_path)
+      if (nlen == 0) return
+      if (nlen >= 2) then
+        if ((g98_path(1:1) == '"' .and. g98_path(nlen:nlen) == '"') .or. &
+            (g98_path(1:1) == "'" .and. g98_path(nlen:nlen) == "'")) then
+          g98_path = adjustl(g98_path(2:nlen - 1))
+          nlen = len_trim(g98_path)
+          if (nlen == 0) return
+        end if
+      end if
+      inquire(file=trim(g98_path), exist=has_g98)
+      if (has_g98) then
+        iok = 1
+        return
+      end if
+      write(*, '(a)') ' Cannot find the file, please input again (or press ENTER to return):'
+    end do
+  end subroutine vib_resolve_xtb_g98
+
+  !-----------------------------------------------------------------------------
+  ! Parser 1: General Molden vibrational file (Multiwfn 300-10, CP2K .mol, others)
+  !-----------------------------------------------------------------------------
+  subroutine vib_load_molden(fname, nat, z_out, xyz_out, m_out, nmd, frq_out, vec_out, desc, stat)
+    character(len=*),          intent(in)  :: fname
+    integer,                   intent(out) :: nat, nmd, stat
+    integer,      allocatable, intent(out) :: z_out(:)
+    real(sym_wp), allocatable, intent(out) :: xyz_out(:,:), m_out(:), frq_out(:), vec_out(:,:,:)
+    character(len=*),          intent(out) :: desc
+
+    integer :: iu, ios, iline, l_freq, l_frcrd, l_atoms, l_norm, l_geom
+    integer :: nfreq, im, iatm, nkept, nskip, itmp
+    logical :: geom_is_angs, geom_is_atoms, has_vib_hdr, keep_mode
+    real(sym_wp) :: x, y, z, x6, y6, z6, rtmp, fval, vnorm2, tr_frac
+    character(len=256) :: line, tline, lcl, tok1, tok2
+    real(sym_wp), allocatable :: frq_tmp(:), vec_tmp(:,:,:)
+
+    nat = 0; nmd = 0; stat = 1; desc = 'Molden vibrational file'
+    l_freq = 0; l_frcrd = 0; l_atoms = 0; l_norm = 0
+    geom_is_angs = .false.
+
+    open(newunit=iu, file=fname, status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+
+    ! Pass 1: Locate section headers (case-insensitive)
+    iline = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      iline = iline + 1
+      tline = adjustl(line)
+      if (len_trim(tline) == 0) cycle
+      if (tline(1:1) /= '[') cycle
+      call str_to_lower(tline, lcl)
+      if (index(lcl, '[freq]') == 1 .and. l_freq == 0) then
+        l_freq = iline
+      else if (index(lcl, '[fr-coord]') == 1 .and. l_frcrd == 0) then
+        l_frcrd = iline
+      else if (index(lcl, '[atoms]') == 1 .and. l_atoms == 0) then
+        l_atoms = iline
+      else if (index(lcl, '[fr-norm-coord]') == 1 .and. l_norm == 0) then
+        l_norm = iline
+      end if
+    end do
+
+    if (l_freq == 0 .or. l_norm == 0) then
+      write(*, '(/,a)') ' Error: Molden file does not contain both [FREQ] and [FR-NORM-COORD] sections!'
+      close(iu)
+      return
+    end if
+    if (l_frcrd > 0) then
+      l_geom = l_frcrd
+      geom_is_atoms = .false.
+      desc = 'Molden vibrational file ([FR-COORD])'
+    else if (l_atoms > 0) then
+      l_geom = l_atoms
+      geom_is_atoms = .true.
+      desc = 'Molden vibrational file ([Atoms])'
+    else
+      write(*, '(/,a)') ' Error: Molden file does not contain [FR-COORD] or [Atoms] coordinates!'
+      close(iu)
+      return
+    end if
+
+    ! Pass 2: Count and load geometry
+    call seek_to_line(iu, l_geom, line)
+    call str_to_lower(line, lcl)
+    geom_is_angs = (index(lcl, 'angs') /= 0)
+
+    nat = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      tline = adjustl(line)
+      if (len_trim(tline) == 0) cycle
+      if (tline(1:1) == '[') exit
+      nat = nat + 1
+    end do
+    if (nat < 1) then
+      write(*, '(/,a)') ' Error: No atomic coordinates found in Molden file!'
+      close(iu)
+      return
+    end if
+
+    allocate(z_out(nat), xyz_out(3, nat), m_out(nat))
+    call seek_to_line(iu, l_geom, line)
+    iatm = 0
+    do while (iatm < nat)
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      tline = adjustl(line)
+      if (len_trim(tline) == 0) cycle
+      if (tline(1:1) == '[') exit
+      iatm = iatm + 1
+      if (geom_is_atoms) then
+        read(tline, *, iostat=ios) tok1, itmp, rtmp, x, y, z
+        if (ios /= 0) read(tline, *, iostat=ios) tok1, itmp, tok2, x, y, z
+      else
+        ! Standard [FR-COORD]: sym x y z; also tolerate 6-column [Atoms]-like lines
+        read(tline, *, iostat=ios) tok1, itmp, rtmp, x6, y6, z6
+        if (ios == 0 .and. itmp == iatm) then
+          x = x6; y = y6; z = z6
+        else
+          read(tline, *, iostat=ios) tok1, x, y, z
+        end if
+      end if
+      if (ios /= 0) then
+        write(*, '(/,a,i0)') ' Error: Failed to parse atomic coordinate line ', iatm
+        close(iu)
+        return
+      end if
+      call vib_elem_to_z(tok1, z_out(iatm), m_out(iatm))
+      if (geom_is_angs) then
+        xyz_out(:, iatm) = (/ x, y, z /)
+      else
+        xyz_out(:, iatm) = (/ x, y, z /) * b2a
+      end if
+    end do
+
+    ! Pass 3: Count and load [FREQ]
+    call seek_to_line(iu, l_freq, line)
+    nfreq = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      tline = adjustl(line)
+      if (len_trim(tline) == 0) cycle
+      if (tline(1:1) == '[') exit
+      nfreq = nfreq + 1
+    end do
+    if (nfreq < 1) then
+      write(*, '(/,a)') ' Error: No frequencies found in [FREQ] section!'
+      close(iu)
+      return
+    end if
+
+    allocate(frq_tmp(nfreq), vec_tmp(3, nat, nfreq))
+    frq_tmp = 0.0d0
+    vec_tmp = 0.0d0
+    call seek_to_line(iu, l_freq, line)
+    im = 0
+    do while (im < nfreq)
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      tline = adjustl(line)
+      if (len_trim(tline) == 0) cycle
+      if (tline(1:1) == '[') exit
+      im = im + 1
+      call parse_freq_token(tline, fval, ios)
+      if (ios /= 0) then
+        write(*, '(/,a,i0)') ' Error: Failed to parse frequency entry ', im
+        close(iu)
+        deallocate(frq_tmp, vec_tmp)
+        return
+      end if
+      frq_tmp(im) = fval
+    end do
+
+    ! Pass 4: Load [FR-NORM-COORD]
+    call seek_to_line(iu, l_norm, line)
+    has_vib_hdr = .false.
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      tline = adjustl(line)
+      if (len_trim(tline) == 0) cycle
+      if (tline(1:1) == '[') exit
+      call str_to_lower(tline, lcl)
+      has_vib_hdr = (index(lcl, 'vibration') == 1)
+      backspace(iu)
+      exit
+    end do
+
+    im = 0
+    if (has_vib_hdr) then
+      do
+        read(iu, '(a)', iostat=ios) line
+        if (ios /= 0) exit
+        tline = adjustl(line)
+        if (len_trim(tline) == 0) cycle
+        if (tline(1:1) == '[') exit
+        call str_to_lower(tline, lcl)
+        if (index(lcl, 'vibration') == 1) then
+          im = im + 1
+          if (im > nfreq) exit
+          iatm = 0
+          do while (iatm < nat)
+            read(iu, '(a)', iostat=ios) line
+            if (ios /= 0) exit
+            tline = adjustl(line)
+            if (len_trim(tline) == 0) cycle
+            if (tline(1:1) == '[') then
+              backspace(iu)
+              exit
+            end if
+            iatm = iatm + 1
+            read(tline, *, iostat=ios) vec_tmp(1:3, iatm, im)
+            if (ios /= 0) then
+              write(*, '(/,a,i0,a,i0)') ' Error: Failed to read displacement for mode ', im, ', atom ', iatm
+              close(iu)
+              deallocate(frq_tmp, vec_tmp)
+              return
+            end if
+          end do
+          if (iatm < nat) then
+            im = im - 1
+            exit
+          end if
+        end if
+      end do
+    else
+      ! Fallback: no "vibration" headers, consecutive nat-line blocks
+      do while (im < nfreq)
+        iatm = 0
+        do while (iatm < nat)
+          read(iu, '(a)', iostat=ios) line
+          if (ios /= 0) exit
+          tline = adjustl(line)
+          if (len_trim(tline) == 0) cycle
+          if (tline(1:1) == '[') exit
+          iatm = iatm + 1
+          read(tline, *, iostat=ios) vec_tmp(1:3, iatm, im + 1)
+          if (ios /= 0) exit
+        end do
+        if (iatm == nat .and. ios == 0) then
+          im = im + 1
+        else
+          exit
+        end if
+      end do
+    end if
+    close(iu)
+
+    if (im < 1) then
+      write(*, '(/,a)') ' Error: No normal-mode displacement vectors could be loaded from [FR-NORM-COORD]!'
+      deallocate(frq_tmp, vec_tmp)
+      return
+    end if
+    nfreq = min(nfreq, im)
+
+    ! Filter out identically zero vectors (and zero-freq rigid-body trans/rot if all 3N modes were exported)
+    nkept = 0
+    nskip = 0
+    do im = 1, nfreq
+      vnorm2 = sum(vec_tmp(:, :, im) * vec_tmp(:, :, im))
+      keep_mode = .true.
+      if (vnorm2 <= 1.0d-20) then
+        keep_mode = .false.
+      else if (nfreq == 3 * nat .and. abs(frq_tmp(im)) < 1.0d-2) then
+        call sym_trans_rot_frac(nat, xyz_out, vec_tmp(:, :, im), tr_frac)
+        if (tr_frac > 0.99d0) keep_mode = .false.
+      end if
+      if (keep_mode) then
+        nkept = nkept + 1
+      else
+        nskip = nskip + 1
+      end if
+    end do
+
+    if (nkept < 1) then
+      write(*, '(/,a)') ' Error: All modes in Molden file had zero displacement or were trans/rot modes!'
+      deallocate(frq_tmp, vec_tmp)
+      return
+    end if
+
+    nmd = nkept
+    allocate(frq_out(nmd), vec_out(3, nat, nmd))
+    nkept = 0
+    do im = 1, nfreq
+      vnorm2 = sum(vec_tmp(:, :, im) * vec_tmp(:, :, im))
+      keep_mode = .true.
+      if (vnorm2 <= 1.0d-20) then
+        keep_mode = .false.
+      else if (nfreq == 3 * nat .and. abs(frq_tmp(im)) < 1.0d-2) then
+        call sym_trans_rot_frac(nat, xyz_out, vec_tmp(:, :, im), tr_frac)
+        if (tr_frac > 0.99d0) keep_mode = .false.
+      end if
+      if (keep_mode) then
+        nkept = nkept + 1
+        frq_out(nkept) = frq_tmp(im)
+        vec_out(:, :, nkept) = vec_tmp(:, :, im)
+      end if
+    end do
+    deallocate(frq_tmp, vec_tmp)
+
+    if (nskip > 0) then
+      write(tok1, '(i0)') nskip
+      desc = trim(desc) // ', skipped ' // trim(tok1) // ' zero/trans-rot modes'
+    end if
+    stat = 0
+  end subroutine vib_load_molden
+
+  !-----------------------------------------------------------------------------
+  ! Parser 2: Gaussian freq / opt+freq output (standard & HPModes) and xTB g98.out
+  !-----------------------------------------------------------------------------
+  subroutine vib_load_gaussian(fname, nat, z_out, xyz_out, m_out, nmd, frq_out, vec_out, desc, stat)
+    character(len=*),          intent(in)  :: fname
+    integer,                   intent(out) :: nat, nmd, stat
+    integer,      allocatable, intent(out) :: z_out(:)
+    real(sym_wp), allocatable, intent(out) :: xyz_out(:,:), m_out(:), frq_out(:), vec_out(:,:,:)
+    character(len=*),          intent(out) :: desc
+
+    integer :: iu, ios, iline, cur_std, cur_inp, cur_zmt
+    integer :: hp_line, hp_std, hp_inp, hp_zmt
+    integer :: st_line, st_std, st_inp, st_zmt
+    integer :: freq_line, o_std, o_inp, o_zmt, ori_line, thermo_line
+    integer :: iatm, icen, ityp, icrd, iel, ncol, inow, k, pos, j_s
+    logical :: use_hp, expect_hp_check, is_xtb
+    real(sym_wp) :: vals(5), mval
+    character(len=256) :: line, sub, lcl
+    character(len=32)  :: ori_name
+
+    nat = 0; nmd = 0; stat = 1; desc = 'Gaussian output'
+    cur_std = 0; cur_inp = 0; cur_zmt = 0
+    hp_line = 0; hp_std = 0; hp_inp = 0; hp_zmt = 0
+    st_line = 0; st_std = 0; st_inp = 0; st_zmt = 0
+    thermo_line = 0
+    expect_hp_check = .false.
+    is_xtb = .false.
+    freq_line = 0
+
+    open(newunit=iu, file=fname, status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+
+    ! Pass 1: Index all orientations, Harmonic frequencies blocks (HPModes vs Standard), and Thermochemistry
+    iline = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      iline = iline + 1
+      if (iline <= 20 .and. (.not. is_xtb)) then
+        call str_to_lower(line, lcl)
+        if (index(lcl, 'generated by the xtb') /= 0 .or. &
+            index(lcl, 'generated by xtb') /= 0) is_xtb = .true.
+      end if
+      if (index(line, 'Standard orientation:') /= 0) then
+        cur_std = iline
+        expect_hp_check = .false.
+      else if (index(line, 'Input orientation:') /= 0) then
+        cur_inp = iline
+        expect_hp_check = .false.
+      else if (index(line, 'Z-Matrix orientation:') /= 0) then
+        cur_zmt = iline
+        expect_hp_check = .false.
+      else if (index(line, 'Harmonic frequencies') /= 0) then
+        freq_line = iline
+        expect_hp_check = .true.
+      else if (expect_hp_check .and. (.not. is_xtb) .and. is_gau_hp_freq_line(line)) then
+        hp_line = freq_line
+        hp_std = cur_std; hp_inp = cur_inp; hp_zmt = cur_zmt
+        expect_hp_check = .false.
+      else if (expect_hp_check .and. index(line, 'Frequencies --') /= 0) then
+        st_line = freq_line
+        st_std = cur_std; st_inp = cur_inp; st_zmt = cur_zmt
+        expect_hp_check = .false.
+      else if (index(line, '- Thermochemistry -') /= 0) then
+        thermo_line = iline
+      end if
+    end do
+
+    if (hp_line == 0 .and. st_line == 0) then
+      if (is_xtb) then
+        write(*, '(/,a)') ' Error: No harmonic frequency section found in this xTB g98.out file!'
+      else
+        write(*, '(/,a)') ' Error: No harmonic frequency section found in this Gaussian output file!'
+      end if
+      close(iu)
+      return
+    end if
+
+    ! Prefer HPModes (5-decimal precision) if it belongs to the final frequency calculation
+    use_hp = (hp_line > 0) .and. &
+             (st_line == 0 .or. (hp_std == st_std .and. hp_inp == st_inp .and. hp_zmt == st_zmt))
+    if (use_hp) then
+      freq_line = hp_line
+      o_std = hp_std; o_inp = hp_inp; o_zmt = hp_zmt
+    else
+      freq_line = st_line
+      o_std = st_std; o_inp = st_inp; o_zmt = st_zmt
+    end if
+
+    ! Match exact orientation frame in which normal coordinates were printed
+    if (o_std > max(o_inp, o_zmt)) then
+      ori_line = o_std
+      ori_name = 'Standard orientation'
+    else if (o_inp >= o_zmt .and. o_inp > 0) then
+      ori_line = o_inp
+      ori_name = 'Input orientation'
+    else if (o_zmt > 0) then
+      ori_line = o_zmt
+      ori_name = 'Z-Matrix orientation'
+    else
+      write(*, '(/,a)') ' Error: Failed to locate matching geometry orientation table in output file!'
+      close(iu)
+      return
+    end if
+
+    if (is_xtb) then
+      desc = 'xTB output (g98.out, mass-weighted modes)'
+    else if (use_hp) then
+      desc = 'Gaussian output (HPModes, ' // trim(ori_name) // ')'
+    else
+      desc = 'Gaussian output (' // trim(ori_name) // ')'
+    end if
+
+    ! Pass 2: Load atomic numbers and coordinates (Angstrom) from ori_line
+    call seek_to_line(iu, ori_line, line)
+    do k = 1, 4
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) then
+        close(iu); return
+      end if
+    end do
+    nat = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      if (index(line, '----') /= 0 .or. len_trim(line) == 0) exit
+      nat = nat + 1
+    end do
+    if (nat < 1) then
+      write(*, '(/,a)') ' Error: Empty geometry table in output file!'
+      close(iu)
+      return
+    end if
+
+    allocate(z_out(nat), xyz_out(3, nat), m_out(nat))
+    call seek_to_line(iu, ori_line, line)
+    do k = 1, 4
+      read(iu, '(a)') line
+    end do
+    do iatm = 1, nat
+      read(iu, *, iostat=ios) icen, z_out(iatm), ityp, xyz_out(1:3, iatm)
+      if (ios /= 0) then
+        write(*, '(/,a,i0)') ' Error: Failed to parse geometry row ', iatm
+        close(iu)
+        return
+      end if
+      if (z_out(iatm) >= 0 .and. z_out(iatm) <= nelesupp) then
+        m_out(iatm) = atmwei(z_out(iatm))
+      else
+        m_out(iatm) = 1.0d0
+      end if
+    end do
+
+    ! Pass 3: Count vibrational modes inside the chosen Harmonic frequencies block
+    call seek_to_line(iu, freq_line, line)
+    nmd = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      if (index(line, 'Harmonic frequencies') /= 0) exit
+      if (index(line, '- Thermochemistry -') /= 0) exit
+      if (index(line, '*****') /= 0) exit
+      if (use_hp) then
+        pos = index(line, 'Frequencies ---')
+        if (pos /= 0) then
+          sub = adjustl(line(pos + 15:))
+          nmd = nmd + count_tokens(sub)
+        end if
+      else
+        pos = index(line, 'Frequencies --')
+        if (pos /= 0) then
+          sub = adjustl(line(pos + 14:))
+          nmd = nmd + count_tokens(sub)
+        end if
+      end if
+    end do
+
+    if (nmd < 1) then
+      write(*, '(/,a)') ' Error: No vibrational modes found in frequency block!'
+      close(iu)
+      return
+    end if
+
+    ! Pass 4: Load frequencies and normal coordinates
+    allocate(frq_out(nmd), vec_out(3, nat, nmd))
+    frq_out = 0.0d0
+    vec_out = 0.0d0
+    call seek_to_line(iu, freq_line, line)
+    inow = 1
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      if (index(line, 'Harmonic frequencies') /= 0) exit
+      if (index(line, '- Thermochemistry -') /= 0) exit
+      if (index(line, '*****') /= 0) exit
+
+      if (use_hp) then
+        pos = index(line, 'Frequencies ---')
+        if (pos == 0) cycle
+        sub = adjustl(line(pos + 15:))
+        ncol = min(count_tokens(sub), nmd - inow + 1)
+        read(sub, *, iostat=ios) frq_out(inow:inow + ncol - 1)
+        if (ios /= 0) then
+          write(*, '(/,a)') ' Error: Failed to parse Gaussian HPModes frequencies!'
+          close(iu); return
+        end if
+        ! Advance to "Coord Atom Element:"
+        do
+          read(iu, '(a)', iostat=ios) line
+          if (ios /= 0) exit
+          if (index(line, 'Coord Atom Element:') /= 0) exit
+        end do
+        if (ios /= 0) exit
+        do
+          read(iu, '(a)', iostat=ios) line
+          if (ios /= 0) exit
+          if (len_trim(line) == 0 .or. index(line, '.') == 0) then
+            backspace(iu)
+            exit
+          end if
+          read(line, *, iostat=ios) icrd, iatm, iel, vals(1:ncol)
+          if (ios /= 0 .or. icrd < 1 .or. icrd > 3 .or. iatm < 1 .or. iatm > nat) then
+            backspace(iu)
+            exit
+          end if
+          do k = 1, ncol
+            vec_out(icrd, iatm, inow + k - 1) = vals(k)
+          end do
+        end do
+        inow = inow + ncol
+      else
+        pos = index(line, 'Frequencies --')
+        if (pos == 0) cycle
+        sub = adjustl(line(pos + 14:))
+        ncol = min(count_tokens(sub), nmd - inow + 1)
+        read(sub, *, iostat=ios) frq_out(inow:inow + ncol - 1)
+        if (ios /= 0) then
+          write(*, '(/,a)') ' Error: Failed to parse vibrational frequencies!'
+          close(iu); return
+        end if
+        ! Advance to "Atom  AN" (or "Atom AN")
+        do
+          read(iu, '(a)', iostat=ios) line
+          if (ios /= 0) exit
+          if (index(line, 'Atom') /= 0 .and. index(line, 'AN') /= 0) exit
+        end do
+        if (ios /= 0) exit
+        do
+          read(iu, '(a)', iostat=ios) line
+          if (ios /= 0) exit
+          if (len_trim(line) == 0 .or. index(line, '.') == 0) then
+            backspace(iu)
+            exit
+          end if
+          if (ncol == 1) then
+            read(line, *, iostat=ios) iatm, iel, vec_out(1:3, iatm, inow)
+          else if (ncol == 2) then
+            read(line, *, iostat=ios) iatm, iel, vec_out(1:3, iatm, inow), vec_out(1:3, iatm, inow + 1)
+          else
+            read(line, *, iostat=ios) iatm, iel, vec_out(1:3, iatm, inow), &
+                                      vec_out(1:3, iatm, inow + 1), vec_out(1:3, iatm, inow + 2)
+          end if
+          if (ios /= 0 .or. iatm < 1 .or. iatm > nat) then
+            backspace(iu)
+            exit
+          end if
+        end do
+        inow = inow + ncol
+      end if
+      if (inow > nmd) exit
+    end do
+
+    ! Pass 5: Load actual isotopic atomic masses from Thermochemistry section if available
+    if (thermo_line > freq_line) then
+      call seek_to_line(iu, thermo_line, line)
+      do
+        read(iu, '(a)', iostat=ios) line
+        if (ios /= 0) exit
+        if (index(line, 'Molecular mass:') /= 0) exit
+        pos = index(line, 'and mass')
+        if (pos /= 0 .and. index(line, 'Atom') /= 0) then
+          j_s = index(line, 'Atom')
+          read(line(j_s + 4:), *, iostat=ios) iatm
+          if (ios == 0 .and. iatm >= 1 .and. iatm <= nat) then
+            read(line(pos + 8:), *, iostat=ios) mval
+            if (ios == 0 .and. mval > 0.0d0) m_out(iatm) = mval
+          end if
+        end if
+      end do
+    end if
+
+    ! xTB g98.out writes mass-weighted normal coordinates q_i = sqrt(m_i) * dx_i;
+    ! convert to unweighted Cartesian displacements dx_i so all loaders share the same
+    ! convention (mass-weighted projection then recovers q_i directly without double weighting)
+    if (is_xtb) then
+      do inow = 1, nmd
+        do iatm = 1, nat
+          vec_out(1:3, iatm, inow) = vec_out(1:3, iatm, inow) / sqrt(max(m_out(iatm), 1.0d-12))
+        end do
+      end do
+    end if
+
+    close(iu)
+    stat = 0
+  end subroutine vib_load_gaussian
+
+  !-----------------------------------------------------------------------------
+  ! Parser 3: ORCA (4/5/6/7) freq / opt+freq output (with or without UseSym)
+  !-----------------------------------------------------------------------------
+  subroutine vib_load_orca(fname, nat, z_out, xyz_out, m_out, nmd, frq_out, vec_out, desc, stat)
+    character(len=*),          intent(in)  :: fname
+    integer,                   intent(out) :: nat, nmd, stat
+    integer,      allocatable, intent(out) :: z_out(:)
+    real(sym_wp), allocatable, intent(out) :: xyz_out(:,:), m_out(:), frq_out(:), vec_out(:,:,:)
+    character(len=*),          intent(out) :: desc
+
+    integer :: iu, ios, iline, cur_ang, cur_au, vf_line, vf_ang, vf_au, nm_line
+    integer :: ndof, iatm, idx, ifrag, col_done, ncols, irow, r, k, pos_c, pos_u
+    integer :: nkept, nskip, col_ints(32)
+    logical :: started, keep_mode
+    real(sym_wp) :: za, mval, fval, vnorm2, tr_frac, vals(32)
+    character(len=256) :: line, tline, tok1
+    real(sym_wp), allocatable :: frq_all(:), mat_all(:,:), vec_one(:,:)
+    logical,      allocatable :: keep_mask(:)
+
+    nat = 0; nmd = 0; stat = 1; desc = 'ORCA output'
+    cur_ang = 0; cur_au = 0; vf_line = 0; vf_ang = 0; vf_au = 0; nm_line = 0
+
+    open(newunit=iu, file=fname, status='old', action='read', iostat=ios)
+    if (ios /= 0) return
+
+    ! Pass 1: Locate final VIBRATIONAL FREQUENCIES, NORMAL MODES, and preceding coordinates
+    iline = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      iline = iline + 1
+      tline = trim(adjustl(line))
+      if (tline == 'CARTESIAN COORDINATES (ANGSTROEM)') then
+        cur_ang = iline
+      else if (tline == 'CARTESIAN COORDINATES (A.U.)') then
+        cur_au = iline
+      else if (tline == 'VIBRATIONAL FREQUENCIES') then
+        vf_line = iline
+        vf_ang = cur_ang
+        vf_au = cur_au
+        nm_line = 0
+      else if (tline == 'NORMAL MODES' .and. vf_line > 0) then
+        nm_line = iline
+      end if
+    end do
+
+    if (vf_line == 0 .or. nm_line == 0) then
+      write(*, '(/,a)') ' Error: Could not locate both VIBRATIONAL FREQUENCIES and NORMAL MODES in ORCA output!'
+      close(iu)
+      return
+    end if
+    if (vf_ang == 0) then
+      write(*, '(/,a)') ' Error: Could not locate CARTESIAN COORDINATES (ANGSTROEM) in ORCA output!'
+      close(iu)
+      return
+    end if
+
+    ! Pass 2: Load coordinates (Angstrom) from vf_ang
+    call seek_to_line(iu, vf_ang, line)
+    read(iu, '(a)', iostat=ios) line ! separator '----'
+    nat = 0
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      if (len_trim(line) == 0) exit
+      nat = nat + 1
+    end do
+    if (nat < 1) then
+      write(*, '(/,a)') ' Error: No atoms found in ORCA coordinates section!'
+      close(iu)
+      return
+    end if
+
+    allocate(z_out(nat), xyz_out(3, nat), m_out(nat))
+    call seek_to_line(iu, vf_ang, line)
+    read(iu, '(a)') line
+    do iatm = 1, nat
+      read(iu, *, iostat=ios) tok1, xyz_out(1:3, iatm)
+      if (ios /= 0) then
+        write(*, '(/,a,i0)') ' Error: Failed to parse ORCA coordinate row ', iatm
+        close(iu)
+        return
+      end if
+      call vib_elem_to_z(tok1, z_out(iatm), m_out(iatm))
+    end do
+
+    ! Load exact atomic masses from CARTESIAN COORDINATES (A.U.) if present for this geometry
+    if (vf_au > vf_ang) then
+      call seek_to_line(iu, vf_au, line)
+      read(iu, '(a)', iostat=ios) line ! '----'
+      read(iu, '(a)', iostat=ios) line ! 'NO LB ZA FRAG MASS X Y Z'
+      do iatm = 1, nat
+        read(iu, *, iostat=ios) idx, tok1, za, ifrag, mval
+        if (ios == 0 .and. mval > 0.0d0) m_out(iatm) = mval
+      end do
+    end if
+
+    ! Pass 3: Load all 3N frequencies from VIBRATIONAL FREQUENCIES
+    ndof = 3 * nat
+    allocate(frq_all(ndof), mat_all(ndof, ndof), vec_one(3, nat), keep_mask(ndof))
+    frq_all = 0.0d0
+    mat_all = 0.0d0
+    call seek_to_line(iu, vf_line, line)
+    started = .false.
+    do
+      read(iu, '(a)', iostat=ios) line
+      if (ios /= 0) exit
+      pos_c = index(line, ':')
+      pos_u = index(line, 'cm**-1')
+      if (pos_c /= 0 .and. pos_u > pos_c) then
+        started = .true.
+        read(line(1:pos_c - 1), *, iostat=ios) idx
+        if (ios == 0 .and. idx >= 0 .and. idx < ndof) then
+          read(line(pos_c + 1:pos_u - 1), *, iostat=ios) fval
+          if (ios == 0) frq_all(idx + 1) = fval
+        end if
+      else if (started) then
+        if (len_trim(line) == 0 .or. index(line, '----') /= 0) exit
+      end if
+    end do
+
+    ! Pass 4: Load full 3N x 3N NORMAL MODES matrix (adapts to 6-col regular & 10-col UseSym blocks)
+    call seek_to_line(iu, nm_line, line)
+    col_done = 0
+    do while (col_done < ndof)
+      ! Find next column-index header line starting with col_done
+      ncols = 0
+      do
+        read(iu, '(a)', iostat=ios) line
+        if (ios /= 0) exit
+        call parse_orca_col_hdr(line, col_done, ndof, ncols, col_ints)
+        if (ncols > 0) exit
+      end do
+      if (ios /= 0 .or. ncols <= 0) then
+        write(*, '(/,a)') ' Error: Failed to parse ORCA NORMAL MODES matrix!'
+        close(iu)
+        deallocate(frq_all, mat_all, vec_one, keep_mask)
+        return
+      end if
+
+      ! Read first data row (skip optional UseSym irrep header line if present)
+      do
+        read(iu, '(a)', iostat=ios) line
+        if (ios /= 0) exit
+        if (len_trim(line) == 0) cycle
+        if (index(line, '.') == 0) cycle
+        read(line, *, iostat=ios) irow, vals(1:ncols)
+        if (ios == 0 .and. irow == 0) exit
+      end do
+      if (ios /= 0) then
+        write(*, '(/,a)') ' Error: Unexpected end of ORCA NORMAL MODES block!'
+        close(iu)
+        deallocate(frq_all, mat_all, vec_one, keep_mask)
+        return
+      end if
+      do k = 1, ncols
+        mat_all(1, col_done + k) = vals(k)
+      end do
+
+      ! Read remaining ndof - 1 rows
+      do r = 2, ndof
+        read(iu, '(a)', iostat=ios) line
+        if (ios /= 0) exit
+        read(line, *, iostat=ios) irow, vals(1:ncols)
+        if (ios /= 0 .or. irow < 0 .or. irow >= ndof) exit
+        do k = 1, ncols
+          mat_all(irow + 1, col_done + k) = vals(k)
+        end do
+      end do
+      if (ios /= 0) then
+        write(*, '(/,a)') ' Error: Failed reading rows of ORCA NORMAL MODES block!'
+        close(iu)
+        deallocate(frq_all, mat_all, vec_one, keep_mask)
+        return
+      end if
+      col_done = col_done + ncols
+    end do
+    close(iu)
+
+    ! Filter out rigid-body translation/rotation modes (both zero-vector and UseSym non-zero modes)
+    keep_mask = .true.
+    nskip = 0
+    do k = 1, ndof
+      do iatm = 1, nat
+        vec_one(1:3, iatm) = mat_all(3 * (iatm - 1) + 1:3 * iatm, k)
+      end do
+      vnorm2 = sum(vec_one * vec_one)
+      keep_mode = .true.
+      if (vnorm2 <= 1.0d-20) then
+        keep_mode = .false.
+      else if (abs(frq_all(k)) < 1.0d-2) then
+        call sym_trans_rot_frac(nat, xyz_out, vec_one, tr_frac)
+        if (tr_frac > 0.99d0) keep_mode = .false.
+      end if
+      keep_mask(k) = keep_mode
+      if (.not. keep_mode) nskip = nskip + 1
+    end do
+
+    nkept = count(keep_mask)
+    if (nkept < 1) then
+      write(*, '(/,a)') ' Error: No vibrational modes remained after filtering trans/rot modes in ORCA output!'
+      deallocate(frq_all, mat_all, vec_one, keep_mask)
+      return
+    end if
+
+    nmd = nkept
+    allocate(frq_out(nmd), vec_out(3, nat, nmd))
+    nkept = 0
+    do k = 1, ndof
+      if (.not. keep_mask(k)) cycle
+      nkept = nkept + 1
+      frq_out(nkept) = frq_all(k)
+      do iatm = 1, nat
+        vec_out(1:3, iatm, nkept) = mat_all(3 * (iatm - 1) + 1:3 * iatm, k)
+      end do
+    end do
+
+    deallocate(frq_all, mat_all, vec_one, keep_mask)
+    if (nskip > 0) then
+      write(tok1, '(i0)') nskip
+      desc = 'ORCA output (skipped ' // trim(tok1) // ' trans/rot modes)'
+    end if
+    stat = 0
+  end subroutine vib_load_orca
+
+  !-----------------------------------------------------------------------------
+  ! Small self-contained parsing helpers for det_vib_irrep
+  !-----------------------------------------------------------------------------
+  subroutine str_to_lower(s_in, s_out)
+    character(len=*), intent(in)  :: s_in
+    character(len=*), intent(out) :: s_out
+    integer :: i, ic, nlen
+    s_out = ' '
+    nlen = min(len_trim(s_in), len(s_out))
+    do i = 1, nlen
+      ic = iachar(s_in(i:i))
+      if (ic >= iachar('A') .and. ic <= iachar('Z')) then
+        s_out(i:i) = achar(ic + 32)
+      else
+        s_out(i:i) = s_in(i:i)
+      end if
+    end do
+  end subroutine str_to_lower
+
+  subroutine seek_to_line(iu, target_line, line_out)
+    integer,          intent(in)  :: iu, target_line
+    character(len=*), intent(out) :: line_out
+    integer :: k, ios
+    rewind(iu)
+    line_out = ' '
+    do k = 1, target_line
+      read(iu, '(a)', iostat=ios) line_out
+      if (ios /= 0) exit
+    end do
+  end subroutine seek_to_line
+
+  integer function count_tokens(str) result(ntok)
+    character(len=*), intent(in) :: str
+    integer :: i, nlen
+    logical :: in_tok
+    ntok = 0
+    in_tok = .false.
+    nlen = len_trim(str)
+    do i = 1, nlen
+      if (str(i:i) /= ' ' .and. str(i:i) /= achar(9)) then
+        if (.not. in_tok) then
+          ntok = ntok + 1
+          in_tok = .true.
+        end if
+      else
+        in_tok = .false.
+      end if
+    end do
+  end function count_tokens
+
+  subroutine parse_freq_token(line, val, ios)
+    character(len=*), intent(in)  :: line
+    real(sym_wp),     intent(out) :: val
+    integer,          intent(out) :: ios
+    character(len=64) :: tok
+    integer :: nlen
+    logical :: is_imag
+    val = 0.0d0
+    tok = ' '
+    read(line, *, iostat=ios) tok
+    if (ios /= 0) return
+    tok = adjustl(tok)
+    is_imag = .false.
+    nlen = len_trim(tok)
+    if (nlen >= 2 .and. (tok(nlen:nlen) == 'i' .or. tok(nlen:nlen) == 'I')) then
+      is_imag = .true.
+      tok(nlen:nlen) = ' '
+    else if (nlen >= 2 .and. (tok(1:1) == 'i' .or. tok(1:1) == 'I')) then
+      is_imag = .true.
+      tok = adjustl(tok(2:))
+    end if
+    read(tok, *, iostat=ios) val
+    if (ios == 0 .and. is_imag) val = -abs(val)
+  end subroutine parse_freq_token
+
+  logical function is_gau_hp_freq_line(line) result(is_hp)
+    character(len=*), intent(in) :: line
+    integer :: pos
+    character(len=1) :: ch
+    is_hp = .false.
+    pos = index(line, 'Frequencies ---')
+    if (pos == 0) return
+    if (pos + 15 > len(line)) return
+    ch = line(pos + 15:pos + 15)
+    if (iachar(ch) < iachar('0') .or. iachar(ch) > iachar('9')) is_hp = .true.
+  end function is_gau_hp_freq_line
+
+  subroutine parse_orca_col_hdr(line, expected_start, ndof, ncols, cols)
+    character(len=*), intent(in)  :: line
+    integer,          intent(in)  :: expected_start, ndof
+    integer,          intent(out) :: ncols, cols(32)
+    integer :: ntok, ios, k
+    character(len=256) :: tline
+
+    ncols = 0
+    tline = adjustl(line)
+    if (len_trim(tline) == 0) return
+    if (index(tline, '.') /= 0 .or. index(tline, ':') /= 0) return
+    ntok = count_tokens(tline)
+    if (ntok < 1 .or. ntok > 32) return
+    if (expected_start + ntok > ndof) return
+    read(tline, *, iostat=ios) cols(1:ntok)
+    if (ios /= 0) return
+    do k = 1, ntok
+      if (cols(k) /= expected_start + k - 1) return
+    end do
+    ncols = ntok
+  end subroutine parse_orca_col_hdr
+
+  subroutine vib_elem_to_z(tok_in, z_val, mass_val)
+    character(len=*), intent(in)  :: tok_in
+    integer,          intent(out) :: z_val
+    real(sym_wp),     intent(out) :: mass_val
+
+    character(len=32) :: tok
+    character(len=2)  :: sym2
+    integer :: ios, iz, i, nlet, ic
+
+    z_val = 0
+    mass_val = 1.0d0
+    tok = adjustl(tok_in)
+    if (len_trim(tok) == 0) return
+
+    ! Accept numeric atomic number directly
+    read(tok, *, iostat=ios) iz
+    if (ios == 0 .and. iz >= 0 .and. iz <= nelesupp) then
+      z_val = iz
+      mass_val = max(atmwei(iz), 1.0d0)
+      return
+    end if
+
+    ! Extract up to 2 leading ASCII letters (strips trailing digits/tags like C1, H_2)
+    sym2 = '  '
+    nlet = 0
+    do i = 1, len_trim(tok)
+      ic = iachar(tok(i:i))
+      if ((ic >= iachar('A') .and. ic <= iachar('Z')) .or. &
+          (ic >= iachar('a') .and. ic <= iachar('z'))) then
+        nlet = nlet + 1
+        if (nlet <= 2) sym2(nlet:nlet) = tok(i:i)
+      else
+        exit
+      end if
+    end do
+    if (nlet == 0) return
+
+    ! Canonical capitalization: first uppercase, second lowercase
+    ic = iachar(sym2(1:1))
+    if (ic >= iachar('a') .and. ic <= iachar('z')) sym2(1:1) = achar(ic - 32)
+    if (nlet >= 2) then
+      ic = iachar(sym2(2:2))
+      if (ic >= iachar('A') .and. ic <= iachar('Z')) sym2(2:2) = achar(ic + 32)
+    end if
+
+    ! Special handling for deuterium (D), tritium (T), ghost atoms (Bq/X/Gh)
+    if (sym2 == 'D ') then
+      z_val = 1
+      mass_val = 2.01410178d0
+      return
+    else if (sym2 == 'T ') then
+      z_val = 1
+      mass_val = 3.01604928d0
+      return
+    else if (sym2 == 'Bq' .or. sym2 == 'X ' .or. sym2 == 'Gh') then
+      z_val = 0
+      mass_val = 1.0d0
+      return
+    end if
+
+    do iz = 1, nelesupp
+      if (sym2 == ind2name(iz)) then
+        z_val = iz
+        mass_val = max(atmwei(iz), 1.0d0)
+        return
+      end if
+    end do
+  end subroutine vib_elem_to_z
+
+end subroutine det_vib_irrep

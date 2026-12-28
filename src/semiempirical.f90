@@ -92,11 +92,12 @@ real*8,allocatable :: Hcore(:,:), W_pair(:), H_diag_1c(:,:), H_thr(:,:,:), e_cor
 real*8,allocatable :: Pa(:,:), Pb(:,:), Fa(:,:), Fb(:,:), Ca(:,:), Cb(:,:)
 real*8,allocatable :: eig_a(:), eig_b(:), q_best(:)
 real*8,allocatable :: F_a_hist(:,:), E_a_hist(:,:), F_b_hist(:,:), E_b_hist(:,:)
-integer :: iter, ndi_cur, info_diag, ndi_slot
+integer :: iter, ndi_cur, info_diag, ndi_slot, oda_steps, diis_steps, n_diis_fail
 real*8 :: e_elec_old, de, dp_rms, dp_rms_next, dp_sq, err_max, damp, shift_val, sum_pop
-real*8 :: e_best, dp_best, vtmp, p_new, diff, norb_sq, tol_e_eff
+real*8 :: e_best, dp_best, err_best, e_oda_best, vtmp, p_new, diff, norb_sq, tol_e_eff
+real*8 :: s_oda, c_oda, s_oda_b, c_oda_b, lam_oda
 character(len=28) :: str_e1, str_e2, str_e3
-logical :: diis_ok, diis_ok_b, use_diis, show_large_prog
+logical :: diis_ok, diis_ok_b, use_diis, use_oda, oda_has_fock, last_step_idemp, show_large_prog
 
 q_am1 = 0.0D0
 e_elec = 0.0D0
@@ -500,6 +501,8 @@ call am1_initial_density(natm, norb, dim_b, ao_start, ao_len, eleidx, zcore, nal
 
 e_elec_old = 0.0D0
 dp_best = 1.0D30
+err_best = 1.0D30
+e_oda_best = 1.0D30
 e_best = 0.0D0
 dp_rms_next = 1.0D0
 norb_sq = dble(norb) * dble(norb)
@@ -517,7 +520,13 @@ do i = 1, natm
 end do
 ndi_cur = 0
 ndi_slot = 0
-use_diis = (ndiis_max >= 2)
+use_oda = (ndiis_max >= 2)
+use_diis = .false.
+oda_has_fock = .false.
+last_step_idemp = .false.
+oda_steps = 0
+diis_steps = 0
+n_diis_fail = 0
 shift_val = 0.0D0
 
 if (verbose) then
@@ -533,16 +542,19 @@ if (verbose) then
 end if
 
 do iter = 1, max_iter
-    ! Build Fock matrix (Fa, and Fb for UHF)
-    if (.not. use_direct_2e) then
-        call am1_build_fock(natm, norb, dim_b, ao_start, ao_len, eleidx, Hcore, &
-                            gss, gsp, gpp, gp2, hsp, npair8, pair_i, pair_j, pair_off, W_pair, &
-                            Pa, Pb, Fa, Fb, is_uhf)
-    else
-        call am1_build_fock_direct(natm, norb, dim_b, ao_start, ao_len, eleidx, xyz_bohr, Hcore, &
-                                   norb_ele, dd, qq, am, ad, aq, gss, gsp, gpp, gp2, hsp, &
-                                   Pa, Pb, Fa, Fb, is_uhf)
+    ! Build Fock matrix (Fa, and Fb for UHF) unless exact ODA already formed F(P_k)
+    if (.not. oda_has_fock) then
+        if (.not. use_direct_2e) then
+            call am1_build_fock(natm, norb, dim_b, ao_start, ao_len, eleidx, Hcore, &
+                                gss, gsp, gpp, gp2, hsp, npair8, pair_i, pair_j, pair_off, W_pair, &
+                                Pa, Pb, Fa, Fb, is_uhf)
+        else
+            call am1_build_fock_direct(natm, norb, dim_b, ao_start, ao_len, eleidx, xyz_bohr, Hcore, &
+                                       norb_ele, dd, qq, am, ad, aq, gss, gsp, gpp, gp2, hsp, &
+                                       Pa, Pb, Fa, Fb, is_uhf)
+        end if
     end if
+    oda_has_fock = .false.
 
     ! Compute electronic energy (OpenMP parallel, zero temporary arrays)
     e_elec = 0.0D0
@@ -603,7 +615,12 @@ do iter = 1, max_iter
         dp_rms = dp_rms_next
     end if
 
-    if (iter > 1 .and. dp_rms < dp_best) then
+    if (use_oda .or. (iter > 1 .and. err_max < 1.0D0)) then
+        if (e_elec < e_oda_best) e_oda_best = e_elec
+    end if
+
+    if (iter > 1 .and. err_max < err_best .and. (e_oda_best > 1.0D29 .or. e_elec <= e_oda_best + 50.0D0)) then
+        err_best = err_max
         dp_best = dp_rms
         e_best = e_elec
         do i = 1, natm
@@ -634,29 +651,154 @@ do iter = 1, max_iter
         flush(6)
     end if
 
-    if (iter > 2 .and. de < tol_e_eff .and. dp_rms < tol_p .and. err_max < 1.0D-5) then
-        converged = .true.
-        niter_out = iter
-        exit
-    end if
-    ! Slightly looser commutator check if energy & density are tightly converged
-    if (iter > 5 .and. de < max(1.0D-10, 1.0D-13 * abs(e_elec)) .and. dp_rms < 1.0D-8 .and. err_max < 1.0D-4) then
-        converged = .true.
-        niter_out = iter
-        exit
+    if (last_step_idemp .or. (.not. use_oda .and. dp_rms < tol_p)) then
+        if (iter > 2 .and. de < tol_e_eff .and. dp_rms < tol_p .and. err_max < 1.0D-5) then
+            converged = .true.
+            niter_out = iter
+            exit
+        end if
+        ! Slightly looser commutator check if energy & density are tightly converged
+        if (iter > 5 .and. de < max(1.0D-10, 1.0D-13 * abs(e_elec)) .and. dp_rms < 1.0D-8 .and. err_max < 1.0D-4) then
+            converged = .true.
+            niter_out = iter
+            exit
+        end if
     end if
 
-    ! Adaptive fallback to level-shifted damped SCF if DIIS stalls past iteration 120
-    if (iter == 120 .and. dp_rms > 1.0D-4) then
-        use_diis = .false.
+    ! Adaptive ODA (Cances-Le Bris Optimal Damping) <-> CDIIS mode control:
+    ! ODA guarantees monotone energy descent and prevents polyion / large-system charge
+    ! sloshing before handing off to CDIIS inside the quadratic convergence basin.
+    if (use_oda) then
+        if ((iter >= 2 .and. last_step_idemp .and. err_max < 0.25D0) .or. &
+            (oda_steps >= 40 .and. err_max < 0.50D0)) then
+            use_oda = .false.
+            use_diis = .true.
+            ndi_cur = 0
+            ndi_slot = 0
+            diis_steps = 0
+            if (n_diis_fail >= 2) then
+                shift_val = min(5.0D0, 1.0D0 * dble(n_diis_fail - 1))
+            else
+                shift_val = 0.0D0
+            end if
+        end if
+    else if (use_diis) then
+        diis_steps = diis_steps + 1
+        if (diis_steps >= 2 .and. (e_elec > e_elec_old + 5.0D0 .or. &
+            (e_oda_best < 1.0D29 .and. e_elec > e_oda_best + 2.0D0) .or. &
+            err_max > 5.0D0 .or. (diis_steps >= 60 .and. dp_rms > 1.0D-4))) then
+            n_diis_fail = n_diis_fail + 1
+            ndi_cur = 0
+            ndi_slot = 0
+            if (n_diis_fail >= 6) then
+                use_diis = .false.
+                use_oda = .false.
+                shift_val = 3.0D0
+            else
+                use_diis = .false.
+                use_oda = .true.
+                oda_steps = 0
+                shift_val = 0.0D0
+            end if
+        end if
+    else if (iter == 120 .and. dp_rms > 1.0D-4 .and. shift_val < 1.0D-6) then
         shift_val = 2.0D0
-        ndi_cur = 0
-        ndi_slot = 0
-    else if (iter == 240 .and. dp_rms > 1.0D-4 .and. ndiis_max >= 2) then
-        use_diis = .true.
-        shift_val = 0.5D0
-        ndi_cur = 0
-        ndi_slot = 0
+    end if
+
+    ! Exact Optimal Damping Algorithm (ODA) step using packed F_a_hist(:,1:2) (zero extra RAM)
+    if (use_oda) then
+        oda_steps = oda_steps + 1
+        call am1_oda_save_fp(norb, ntri, Fa, Pa, F_a_hist(:, 1), F_a_hist(:, 2))
+        if (is_uhf) then
+            call am1_oda_save_fp(norb, ntri, Fb, Pb, F_b_hist(:, 1), F_b_hist(:, 2))
+        end if
+
+        call am1_diag_sym(norb, Fa, eig_a, Ca, info_diag)
+        if (info_diag /= 0) then
+            ierr = 5
+            exit
+        end if
+        if (is_uhf) then
+            call am1_diag_sym(norb, Fb, eig_b, Cb, info_diag)
+            if (info_diag /= 0) then
+                ierr = 5
+                exit
+            end if
+        end if
+
+        ! Form Aufbau density P_tilde directly in Pa (and Pb)
+        if (nalpha > 0) then
+            call dsyrk('U', 'N', norb, nalpha, 1.0D0, Ca, norb, 0.0D0, Pa, norb)
+            !$omp parallel do default(shared) private(j, i) schedule(dynamic, 32)
+            do j = 1, norb
+                do i = 1, j - 1
+                    Pa(j, i) = Pa(i, j)
+                end do
+            end do
+            !$omp end parallel do
+        else
+            Pa = 0.0D0
+        end if
+        if (is_uhf) then
+            if (nbeta > 0) then
+                call dsyrk('U', 'N', norb, nbeta, 1.0D0, Cb, norb, 0.0D0, Pb, norb)
+                !$omp parallel do default(shared) private(j, i) schedule(dynamic, 32)
+                do j = 1, norb
+                    do i = 1, j - 1
+                        Pb(j, i) = Pb(i, j)
+                    end do
+                end do
+                !$omp end parallel do
+            else
+                Pb = 0.0D0
+            end if
+        end if
+
+        ! Build F_tilde = F(P_tilde) into Fa (and Fb)
+        if (.not. use_direct_2e) then
+            call am1_build_fock(natm, norb, dim_b, ao_start, ao_len, eleidx, Hcore, &
+                                gss, gsp, gpp, gp2, hsp, npair8, pair_i, pair_j, pair_off, W_pair, &
+                                Pa, Pb, Fa, Fb, is_uhf)
+        else
+            call am1_build_fock_direct(natm, norb, dim_b, ao_start, ao_len, eleidx, xyz_bohr, Hcore, &
+                                       norb_ele, dd, qq, am, ad, aq, gss, gsp, gpp, gp2, hsp, &
+                                       Pa, Pb, Fa, Fb, is_uhf)
+        end if
+
+        ! Exact quadratic line-search coefficients along P(lam) = (1-lam)*P_k + lam*P_tilde
+        call am1_oda_line_terms(norb, ntri, F_a_hist(:, 1), F_a_hist(:, 2), Fa, Pa, s_oda, c_oda)
+        if (.not. is_uhf) then
+            s_oda = 2.0D0 * s_oda
+            c_oda = 2.0D0 * c_oda
+        else
+            call am1_oda_line_terms(norb, ntri, F_b_hist(:, 1), F_b_hist(:, 2), Fb, Pb, s_oda_b, c_oda_b)
+            s_oda = s_oda + s_oda_b
+            c_oda = c_oda + c_oda_b
+        end if
+
+        if (s_oda < 0.0D0) then
+            if (c_oda <= -s_oda) then
+                lam_oda = 1.0D0
+            else
+                lam_oda = -s_oda / c_oda
+            end if
+        else
+            lam_oda = 0.25D0
+        end if
+        lam_oda = max(1.0D-4, min(1.0D0, lam_oda))
+        last_step_idemp = (lam_oda >= 1.0D0 - 1.0D-6)
+
+        e_elec_old = e_elec
+        dp_sq = 0.0D0
+        call am1_oda_mix_fp(norb, ntri, lam_oda, F_a_hist(:, 1), F_a_hist(:, 2), Fa, Pa, dp_sq)
+        if (is_uhf) then
+            call am1_oda_mix_fp(norb, ntri, lam_oda, F_b_hist(:, 1), F_b_hist(:, 2), Fb, Pb, dp_sq)
+            dp_rms_next = sqrt(dp_sq / norb_sq)
+        else
+            dp_rms_next = sqrt(4.0D0 * dp_sq / norb_sq)
+        end if
+        oda_has_fock = .true.
+        cycle
     end if
 
     ! Store packed-triangle DIIS history (starting at iter >= 2 so an initial
@@ -759,13 +901,14 @@ do iter = 1, max_iter
     end if
 
     ! Fused damping, RMS(dP) calculation, and in-place density update (eliminates Pa_old/Pb_old)
-    if (iter <= 2) then
-        damp = 0.5D0
-    else if (.not. use_diis) then
-        damp = 0.65D0
-    else
+    if (use_diis) then
         damp = 0.0D0
+    else if (iter <= 2) then
+        damp = 0.5D0
+    else
+        damp = 0.65D0
     end if
+    last_step_idemp = (damp < 1.0D-6)
     dp_sq = 0.0D0
     if (.not. is_uhf) then
         !$omp parallel do default(shared) private(nu, mu, p_new, diff) reduction(+:dp_sq)
@@ -2356,6 +2499,111 @@ do i = 1, natm
 end do
 
 deallocate(P_pair, J_diag)
+end subroutine
+
+
+!!---- Pack symmetric Fock matrix F and density matrix P into upper-triangular
+!!     vectors F_pk(ntri) and P_pk(ntri) for zero-extra-memory ODA storage.
+subroutine am1_oda_save_fp(norb, ntri, F_mat, P_mat, F_pk, P_pk)
+implicit none
+integer,intent(in) :: norb
+integer*8,intent(in) :: ntri
+real*8,intent(in) :: F_mat(norb, norb), P_mat(norb, norb)
+real*8,intent(out) :: F_pk(ntri), P_pk(ntri)
+
+integer :: i, j
+integer*8 :: base_f
+
+!$omp parallel do default(shared) private(j, i, base_f) schedule(dynamic, 32)
+do j = 1, norb
+    base_f = (int(j - 1, 8) * int(j, 8)) / 2_8
+    do i = 1, j
+        F_pk(base_f + int(i, 8)) = F_mat(i, j)
+        P_pk(base_f + int(i, 8)) = P_mat(i, j)
+    end do
+end do
+!$omp end parallel do
+end subroutine
+
+
+!!---- Compute single-spin exact ODA quadratic line-search traces:
+!!     s_term = Tr(F_old * (P_new - P_old))
+!!     c_term = Tr((F_new - F_old) * (P_new - P_old))
+subroutine am1_oda_line_terms(norb, ntri, F_old_pk, P_old_pk, F_new, P_new, s_term, c_term)
+implicit none
+integer,intent(in) :: norb
+integer*8,intent(in) :: ntri
+real*8,intent(in) :: F_old_pk(ntri), P_old_pk(ntri), F_new(norb, norb), P_new(norb, norb)
+real*8,intent(out) :: s_term, c_term
+
+integer :: i, j
+integer*8 :: base_f, idx
+real*8 :: f_old, p_old, dp_val, df_val, wt
+
+s_term = 0.0D0
+c_term = 0.0D0
+!$omp parallel do default(shared) private(j, i, base_f, idx, f_old, p_old, dp_val, df_val, wt) &
+!$omp reduction(+:s_term, c_term) schedule(dynamic, 32)
+do j = 1, norb
+    base_f = (int(j - 1, 8) * int(j, 8)) / 2_8
+    do i = 1, j
+        idx = base_f + int(i, 8)
+        f_old = F_old_pk(idx)
+        p_old = P_old_pk(idx)
+        dp_val = P_new(i, j) - p_old
+        df_val = F_new(i, j) - f_old
+        if (i == j) then
+            wt = 1.0D0
+        else
+            wt = 2.0D0
+        end if
+        s_term = s_term + wt * f_old * dp_val
+        c_term = c_term + wt * df_val * dp_val
+    end do
+end do
+!$omp end parallel do
+end subroutine
+
+
+!!---- Form exact ODA linear combination of density and Fock matrices in-place:
+!!     P_mat <- (1-lam)*P_old + lam*P_mat,  F_mat <- (1-lam)*F_old + lam*F_mat
+!!     and accumulate Frobenius squared density change ||P_new - P_old||_F^2 into dp_sq.
+subroutine am1_oda_mix_fp(norb, ntri, lam, F_old_pk, P_old_pk, F_mat, P_mat, dp_sq)
+implicit none
+integer,intent(in) :: norb
+integer*8,intent(in) :: ntri
+real*8,intent(in) :: lam, F_old_pk(ntri), P_old_pk(ntri)
+real*8,intent(inout) :: F_mat(norb, norb), P_mat(norb, norb), dp_sq
+
+integer :: i, j
+integer*8 :: base_f, idx
+real*8 :: om_lam, p_old, f_old, p_mix, diff, sq_loc
+
+om_lam = 1.0D0 - lam
+sq_loc = 0.0D0
+!$omp parallel do default(shared) private(j, i, base_f, idx, p_old, f_old, p_mix, diff) &
+!$omp reduction(+:sq_loc) schedule(dynamic, 32)
+do j = 1, norb
+    base_f = (int(j - 1, 8) * int(j, 8)) / 2_8
+    do i = 1, j
+        idx = base_f + int(i, 8)
+        f_old = F_old_pk(idx)
+        p_old = P_old_pk(idx)
+        p_mix = om_lam * p_old + lam * P_mat(i, j)
+        diff = p_mix - p_old
+        P_mat(i, j) = p_mix
+        F_mat(i, j) = om_lam * f_old + lam * F_mat(i, j)
+        if (i /= j) then
+            P_mat(j, i) = p_mix
+            F_mat(j, i) = F_mat(i, j)
+            sq_loc = sq_loc + 2.0D0 * diff * diff
+        else
+            sq_loc = sq_loc + diff * diff
+        end if
+    end do
+end do
+!$omp end parallel do
+dp_sq = dp_sq + sq_loc
 end subroutine
 
 

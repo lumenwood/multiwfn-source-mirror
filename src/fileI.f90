@@ -167,6 +167,18 @@ else !Plain text file
 			ifload=1
         end if
     end if
+    !Try to load as Molden file with non-standard extension
+    if (ifload==0) then
+        open(10,file=thisfilename,status="old")
+        call loclabel(10,"[Molden Format]",ifound,maxline=100)
+        if (ifound==0) call loclabel(10,"[MOLDEN FORMAT]",ifound,maxline=100)
+        if (ifound==0) call loclabel(10,"[molden format]",ifound,maxline=100)
+        close(10)
+        if (ifound==1) then
+            call readmolden(thisfilename,infomode)
+            ifload=1
+        end if
+    end if
     !Try to load as Turbomole input file ($coord in the first line)
     if (ifload==0) then
 		open(10,file=thisfilename,status="old")
@@ -2389,11 +2401,13 @@ character(len=*) name
 
 ifiletype=11
 open(10,file=name,status="old")
-!Molden file containing vibrational modes exported by CP2K also has .mol extension. If it is the case, regarded as plain text file
+!Molden file containing vibrational modes exported by CP2K also has .mol extension.
 call loclabel(10,"[Molden Format]",ifound,maxline=100)
+if (ifound==0) call loclabel(10,"[MOLDEN FORMAT]",ifound,maxline=100)
+if (ifound==0) call loclabel(10,"[molden format]",ifound,maxline=100)
 if (ifound==1) then
-	ifiletype=0
     close(10)
+    call readmolden(name,infomode)
     return
 end if
 rewind(10)
@@ -4230,54 +4244,129 @@ end if
 !!!!! Load atom information
 call loclabel(10,"[Atoms]",ifound)
 if (ifound==0) call loclabel(10,"[ATOMS]",ifound)
-ilenunit=1 !Default length unit is a.u. =2 means Angstrom
-read(10,"(a)") c80
-if (index(c80,"Angs")/=0) ilenunit=2
-ncenter=0
-do while(.true.) !Count the number of atoms
+if (ifound==0) call loclabel(10,"[atoms]",ifound)
+if (ifound==1) then
+	ilenunit=1 !Default length unit is a.u. =2 means Angstrom
 	read(10,"(a)") c80
-	if (c80==" ".or.index(c80,"[")/=0) then !Have passed atom field
-		exit
-	end if
-	ncenter=ncenter+1
-end do
-if (allocated(a)) deallocate(a)
-allocate(a(ncenter))
-call loclabel(10,"[Atoms]",ifound) !Return to [Atoms]
-if (ifound==0) call loclabel(10,"[ATOMS]",ifound)
-read(10,"(a)") c80
-!NOTICE: molden input file has a severe drawback, namely atomic charge is not explicitly recorded, this will be problematic when ECP is used
-!In Multiwfn, atomic index is determined according to atomic name, while "atom number" column is read as atomic charge. Therefore, if you already know
-!current file have used ECP, then you can open the file and manually change the atomic number to atomic charge.
-do iatm=1,ncenter
-	read(10,"(a)") c200tmp
-	read(c200tmp,*,iostat=ierror) c80,nouse,a(iatm)%charge,a(iatm)%x,a(iatm)%y,a(iatm)%z
-    if (ierror/=0) then
-        read(c200tmp,*) c80,nouse,c80tmp,a(iatm)%x,a(iatm)%y,a(iatm)%z
-    end if
-	call lc2uc(c80(1:1)) !Convert to upper case
-	call uc2lc(c80(2:2)) !Convert to lower case
-	do i=0,nelesupp
-		if (iachar(c80(2:2))>=48.and.iachar(c80(2:2))<=57) c80(2:2)=' ' !Dalton adds number after element name
-		if (c80(1:2)==ind2name(i)) then
-			a(iatm)%index=i
-			a(iatm)%name=ind2name(i)
+	c80tmp=c80
+	call struc2lc(c80tmp)
+	if (index(c80tmp,"angs")/=0) ilenunit=2
+	ncenter=0
+	do while(.true.) !Count the number of atoms
+		read(10,"(a)",iostat=ierror) c80
+		if (ierror/=0.or.c80==" ".or.index(c80,"[")/=0) then !Have passed atom field
 			exit
 		end if
-	    if (i==nelesupp) then
-            if (infomode==0) then
-		        write(*,"(/,3a,i5,'!')") " Warning: Found unknown element ",trim(c80(1:2))," with atom index of",iatm
-		        write(*,*) "This atom now is recognized as Bq (ghost atom)"
-            end if
-		    a(iatm)%index=0
-            a(iatm)%name=ind2name(0)
-	    end if
+		ncenter=ncenter+1
 	end do
-end do
-if (ilenunit==2) then !Angstrom->a.u.
-	a%x=a%x/b2a
-	a%y=a%y/b2a
-	a%z=a%z/b2a
+	if (allocated(a)) deallocate(a)
+	allocate(a(ncenter))
+	call loclabel(10,"[Atoms]",ifound) !Return to [Atoms]
+	if (ifound==0) call loclabel(10,"[ATOMS]",ifound)
+	if (ifound==0) call loclabel(10,"[atoms]",ifound)
+	read(10,"(a)") c80
+	!NOTICE: molden input file has a severe drawback, namely atomic charge is not explicitly recorded, this will be problematic when ECP is used
+	!In Multiwfn, atomic index is determined according to atomic name, while "atom number" column is read as atomic charge. Therefore, if you already know
+	!current file have used ECP, then you can open the file and manually change the atomic number to atomic charge.
+	do iatm=1,ncenter
+		read(10,"(a)") c200tmp
+		read(c200tmp,*,iostat=ierror) c80,nouse,a(iatm)%charge,a(iatm)%x,a(iatm)%y,a(iatm)%z
+	    if (ierror/=0) then
+	        read(c200tmp,*) c80,nouse,c80tmp,a(iatm)%x,a(iatm)%y,a(iatm)%z
+	    end if
+		call lc2uc(c80(1:1)) !Convert to upper case
+		call uc2lc(c80(2:2)) !Convert to lower case
+		do i=0,nelesupp
+			if (iachar(c80(2:2))>=48.and.iachar(c80(2:2))<=57) c80(2:2)=' ' !Dalton adds number after element name
+			if (c80(1:2)==ind2name(i)) then
+				a(iatm)%index=i
+				a(iatm)%name=ind2name(i)
+				exit
+			end if
+		    if (i==nelesupp) then
+	            if (infomode==0) then
+			        write(*,"(/,3a,i5,'!')") " Warning: Found unknown element ",trim(c80(1:2))," with atom index of",iatm
+			        write(*,*) "This atom now is recognized as Bq (ghost atom)"
+	            end if
+			    a(iatm)%index=0
+	            a(iatm)%name=ind2name(0)
+		    end if
+		end do
+	end do
+	if (ilenunit==2) then !Angstrom->a.u.
+		a%x=a%x/b2a
+		a%y=a%y/b2a
+		a%z=a%z/b2a
+	end if
+else
+	!Fallback for vibrational-only Molden files without [Atoms] (e.g. Multiwfn 300-10)
+	call loclabel(10,"[FR-COORD]",ifound)
+	if (ifound==0) call loclabel(10,"[Fr-Coord]",ifound)
+	if (ifound==0) call loclabel(10,"[fr-coord]",ifound)
+	if (ifound==1) then
+		ilenunit=1 !Bohr per Molden specification
+		read(10,"(a)") c80
+		c80tmp=c80
+		call struc2lc(c80tmp)
+		if (index(c80tmp,"angs")/=0) ilenunit=2
+		ncenter=0
+		do while(.true.)
+			read(10,"(a)",iostat=ierror) c80
+			if (ierror/=0.or.c80==" ".or.index(c80,"[")/=0) exit
+			ncenter=ncenter+1
+		end do
+		if (allocated(a)) deallocate(a)
+		allocate(a(ncenter))
+		call loclabel(10,"[FR-COORD]",ifound)
+		if (ifound==0) call loclabel(10,"[Fr-Coord]",ifound)
+		if (ifound==0) call loclabel(10,"[fr-coord]",ifound)
+		read(10,"(a)") c80
+		do iatm=1,ncenter
+			read(10,"(a)") c200tmp
+			read(c200tmp,*) c80,a(iatm)%x,a(iatm)%y,a(iatm)%z
+			call lc2uc(c80(1:1))
+			call uc2lc(c80(2:2))
+			do i=0,nelesupp
+				if (iachar(c80(2:2))>=48.and.iachar(c80(2:2))<=57) c80(2:2)=' '
+				if (c80(1:2)==ind2name(i)) then
+					a(iatm)%index=i
+					a(iatm)%name=ind2name(i)
+					exit
+				end if
+				if (i==nelesupp) then
+					a(iatm)%index=0
+					a(iatm)%name=ind2name(0)
+				end if
+			end do
+			a(iatm)%charge=a(iatm)%index
+		end do
+		if (ilenunit==2) then
+			a%x=a%x/b2a
+			a%y=a%y/b2a
+			a%z=a%z/b2a
+		end if
+	end if
+end if
+
+!Check if this is a vibrational-only Molden file without [GTO] basis set information
+call loclabel(10,"[GTO]",ifound)
+if (ifound==0) call loclabel(10,"[gto]",ifound)
+if (ifound==0) then
+	call loclabel(10,"[FREQ]",ifound)
+	if (ifound==0) call loclabel(10,"[Freq]",ifound)
+	if (ifound==0) call loclabel(10,"[freq]",ifound)
+	if (ifound==0) call loclabel(10,"[FR-NORM-COORD]",ifound)
+	if (ifound==0) call loclabel(10,"[fr-norm-coord]",ifound)
+	if (ifound==1) then
+		ifiletype=0
+		if (allocated(a)) then
+			a%charge=a%index
+			call guessnelec
+		end if
+		if (infomode==0) write(*,"(a)") " Note: No [GTO] field found; loaded geometry from vibrational Molden file"
+		close(10)
+		return
+		end if
 end if
 
 !If user manually specified number of valence electrons of specific element, use it

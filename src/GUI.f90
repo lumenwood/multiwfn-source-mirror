@@ -162,6 +162,7 @@ if (ifPBC==0) call swgatt(idisshowboundaryatom,"INACTIVE","STATUS")
 CALL wgapp(idisotherset,"Set atom highlighting",idishighlightatom)
 CALL wgapp(idisotherset,"Choose plotting wavefunction or density",idiswfndens)
 CALL wgapp(idisotherset,"Load bonding connectivity from mol/mol2 file",idisloadconn)
+CALL wgapp(idisotherset,"Add/Remove bond",idisaddrmbond)
 CALL WGPOP(idiswindow,"Tools",idistools)
 CALL wgapp(idistools,"Write settings to GUIsettings.ini",idiswriteGUIsetting)
 CALL wgapp(idistools,"Load settings from GUIsettings.ini",idisloadGUIsetting)
@@ -317,6 +318,7 @@ call SWGCBK(idisgetatmidx_by_ele,getatmidx_by_ele)
 call SWGCBK(idisshowcoordA,showcoordA)
 call SWGCBK(idisshowcoordB,showcoordB)
 call SWGCBK(idisloadconn,loadconn)
+call SWGCBK(idisaddrmbond,addrmbond)
 call SWGCBK(idisshowfractcoord,showfractcoord)
 call SWGCBK(idisexpintcoord,export_intcoord)
 call SWGCBK(idisreturn,GUIreturn)
@@ -486,6 +488,7 @@ CALL wgapp(idisotherset,"Toggle showing all boundary atoms",idisshowboundaryatom
 if (ifPBC==0) call swgatt(idisshowboundaryatom,"INACTIVE","STATUS")
 CALL wgapp(idisotherset,"Set atom highlighting",idishighlightatom)
 CALL wgapp(idisotherset,"Load bonding connectivity from mol/mol2 file",idisloadconn)
+CALL wgapp(idisotherset,"Add/Remove bond",idisaddrmbond)
 CALL wgapp(idisotherset,"Write settings to isosur.ini",idiswriteisosursetting)
 CALL wgapp(idisotherset,"Load settings from isosur.ini",idisloadisosursetting)
 CALL WGPOP(idiswindow,"Tools",idistools)
@@ -586,6 +589,7 @@ call SWGCBK(idisscrval,setscrval)
 call SWGCBK(idisshowhydrogen,setshowhydrogen)
 call SWGCBK(idishighlightatom,sethighlightatom)
 call SWGCBK(idisloadconn,loadconn)
+call SWGCBK(idisaddrmbond,addrmbond)
 call SWGCBK(idiswriteisosursetting,write_isosur_setting)
 call SWGCBK(idisloadisosursetting,load_isosur_setting)
 if (isosursec==0) call SWGCBK(idisshowbothsign,setshowbothsign)
@@ -3125,6 +3129,36 @@ end if
 call readmolconn(trim(myDWGTXTstr))
 call drawmol
 call dwgmsg("Bonding connectivity has been loaded and updated!")
+end subroutine
+
+
+
+!!!-------- Add or remove bond between two specific atoms
+subroutine addrmbond(id)
+use defvar
+integer,intent (in) :: id
+integer iatm1,iatm2,ierror
+call myDWGTXT("Input indices of two atoms to add or remove bond, e.g. 3,5"," ")
+if (myDWGTXTstr==" ") return
+iatm1=0; iatm2=0
+read(myDWGTXTstr,*,iostat=ierror) iatm1,iatm2
+if (ierror/=0.or.iatm1<1.or.iatm1>ncenter.or.iatm2<1.or.iatm2>ncenter.or.iatm1==iatm2) then
+    call dwgmsg("Error: Invalid atom indices!")
+    return
+end if
+if (a(iatm1)%index==0.or.a(iatm2)%index==0) then
+    call dwgmsg("Error: Ghost atom (Bq) cannot be bonded!")
+    return
+end if
+if (.not.allocated(connmat)) call genconnmat(0,0)
+if (connmat(iatm1,iatm2)==0) then
+    connmat(iatm1,iatm2)=1; connmat(iatm2,iatm1)=1
+    write(*,"(' Added bond between atom',i6,' and',i6)") iatm1,iatm2
+else
+    connmat(iatm1,iatm2)=0; connmat(iatm2,iatm1)=0
+    write(*,"(' Removed bond between atom',i6,' and',i6)") iatm1,iatm2
+end if
+call drawmol
 end subroutine
 
 

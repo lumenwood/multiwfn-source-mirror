@@ -198,7 +198,7 @@ otherfunc.o : otherfunc.f90 $(modules)
 otherfunc2.o : otherfunc2.f90 $(modules)
 	$(FC) $(OPT) -c otherfunc2.f90
 
-otherfunc3.o : otherfunc3.f90 $(modules) symmetry.o
+otherfunc3.o : otherfunc3.f90 $(modules)
 	$(FC) $(OPT) -c otherfunc3.f90
 
 forcefield.o : forcefield.f90 define.o
