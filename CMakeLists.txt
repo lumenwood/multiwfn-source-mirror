@@ -94,16 +94,27 @@ if(MULTIWFN_BUILD_GUI)
   set(MULTIWFN_TARGET Multiwfn)
   set(MULTIWFN_GRAPHICS_SOURCES
     "${MULTIWFN_SOURCE_DIR}/dislin_d.f90"
-    "${MULTIWFN_SOURCE_DIR}/mouse_rotate.f90"
   )
   if(WIN32)
+    list(APPEND MULTIWFN_GRAPHICS_SOURCES "${MULTIWFN_SOURCE_DIR}/mouse_rotate.f90")
     # The Win32 POINT type conflicts with DISLIN's point procedure when both
     # modules are imported by GUI.f90. Keep the synchronized sources unchanged.
     set_property(SOURCE "${MULTIWFN_SOURCE_DIR}/mouse_rotate.f90" APPEND PROPERTY
       COMPILE_DEFINITIONS "POINT=MultiwfnWin32Point")
     set(MULTIWFN_GUI_PLATFORM_LIBRARIES opengl32 gdi32 user32)
   else()
-    list(APPEND MULTIWFN_GRAPHICS_SOURCES "${MULTIWFN_SOURCE_DIR}/ext/xlib.f90")
+    if(APPLE)
+      # Upstream mouse_rotate.f90 uses GNU ld --wrap hooks for Linux OpenMotif/X11,
+      # which Apple ld does not support and native Cocoa DISLIN on macOS does not use.
+      list(APPEND MULTIWFN_GRAPHICS_SOURCES
+        "${MULTIWFN_SOURCE_DIR}/noGUI/mouse_rotate_empty.f90"
+      )
+    else()
+      list(APPEND MULTIWFN_GRAPHICS_SOURCES
+        "${MULTIWFN_SOURCE_DIR}/mouse_rotate.f90"
+        "${MULTIWFN_SOURCE_DIR}/ext/xlib.f90"
+      )
+    endif()
     find_package(X11 REQUIRED)
     find_package(OpenGL REQUIRED)
     find_library(MULTIWFN_MOTIF_LIBRARY NAMES Xm REQUIRED)
@@ -219,13 +230,6 @@ if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
   endforeach()
 endif()
 
-# DFTxclib.F is fixed-form Fortran whose continuation lines begin with '#'.
-# Passing that file through cpp turns valid Fortran into invalid directives.
-set_source_files_properties(
-  "${MULTIWFN_SOURCE_DIR}/DFTxclib.F"
-  PROPERTIES Fortran_PREPROCESS OFF
-)
-
 set(upstream_manifest "${CMAKE_CURRENT_SOURCE_DIR}/upstream.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${upstream_manifest}")
 file(READ "${upstream_manifest}" upstream_metadata)
@@ -282,14 +286,17 @@ if(MULTIWFN_BUILD_GUI)
   if(MINGW)
     # The Windows GUI build needs the large stack reserve used by upstream builds.
     target_link_options(${MULTIWFN_TARGET} PRIVATE "-Wl,--stack,1900000000")
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Upstream Linux mouse_rotate.f90 intercepts DISLIN's XtCreateManagedWidget
+    # and qqwini calls via GNU ld symbol wrapping.
+    target_link_options(${MULTIWFN_TARGET} PRIVATE
+      "-Wl,--wrap=XtCreateManagedWidget"
+      "-Wl,--wrap=qqwini"
+    )
   endif()
 endif()
 
 if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
-  set_source_files_properties(
-    "${MULTIWFN_SOURCE_DIR}/O1.f90"
-    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O1>"
-  )
   if(MULTIWFN_GNU_HOT_OPT_LEVEL)
     set_source_files_properties(
       "${MULTIWFN_SOURCE_DIR}/function.f90"
