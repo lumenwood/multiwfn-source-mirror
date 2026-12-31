@@ -24,6 +24,10 @@ real*8,allocatable :: cubp(:,:,:)
 character ctemp*5,c80tmp*80
 logical liortho,lwx,lwy,lwz,lwrap
 integer nxp,nyp,nzp
+integer iu_b,iv_b,ic_b,jc_b,kb_b,mb_b,nbres_b,dsh_b(3)
+integer,parameter :: maxcopy_b=27
+integer,allocatable :: sh_tmp_b(:,:),ncopy_b(:),copy_idx_b(:,:)
+real*8 dcart_b(3),dfract_b(3)
 integer,external :: ifgridortho
 
 !Set viewpoint
@@ -233,22 +237,89 @@ if (idrawmol==1) then
 	end do
 	!Draw bonds. If connectivity is available, then do not automatically determine bonding
 	CALL MATOP3(bondclrR,bondclrG,bondclrB,'diffuse')
-    if (allocated(connmat)) then !Note that when using defined connectivity, bonds for boundary atoms will not be plotted
-	    do i=1,ncenter
-		    do j=i+1,ncenter
-                if (ishowhydrogen==0.and.(a(i)%index==1.or.a(j)%index==1)) cycle
-			    if (a(i)%index==0.or.a(j)%index==0) cycle !Never make Bq atoms bonding
-			    if (connmat(i,j)/=0) then
-                    if (ncenter<100.or.isavepic==1) then
-                        CALL TUBE3D(a(i)%x,a(i)%y,a(i)%z,a(j)%x,a(j)%y,a(j)%z,bondradius,20,20) !Resolution of 20,20 is visually perfect
-                    else if (ncenter<300) then
-                        CALL TUBE3D(a(i)%x,a(i)%y,a(i)%z,a(j)%x,a(j)%y,a(j)%z,bondradius,15,15)
-                    else
-                        CALL TUBE3D(a(i)%x,a(i)%y,a(i)%z,a(j)%x,a(j)%y,a(j)%z,bondradius,8,8)
-                    end if
+    if (allocated(connmat)) then
+        if (ifPBC>0.and.ncenter_tmp>ncenter) then
+            !Draw stored in-cell (connmat) and cross-cell (conn_pbc_*) bonds including replicated boundary atoms
+            if (ncenter_tmp<100.or.isavepic==1) then
+                nbres_b=20
+            else if (ncenter_tmp<300) then
+                nbres_b=15
+            else
+                nbres_b=8
+            end if
+            allocate(sh_tmp_b(3,ncenter_tmp),ncopy_b(ncenter),copy_idx_b(maxcopy_b,ncenter))
+            sh_tmp_b=0; ncopy_b=0; copy_idx_b=0
+            do kb_b=1,ncenter_tmp
+                iu_b=a_tmp_idx(kb_b)
+                if (kb_b>ncenter) then
+                    dcart_b(1)=a_tmp(kb_b)%x-a(iu_b)%x
+                    dcart_b(2)=a_tmp(kb_b)%y-a(iu_b)%y
+                    dcart_b(3)=a_tmp(kb_b)%z-a(iu_b)%z
+                    call Cart2fract(dcart_b,dfract_b)
+                    sh_tmp_b(:,kb_b)=nint(dfract_b(:))
+                    if (ifPBC<3) sh_tmp_b(3,kb_b)=0
+                    if (ifPBC<2) sh_tmp_b(2,kb_b)=0
                 end if
-		    end do
-	    end do
+                if (ncopy_b(iu_b)<maxcopy_b) then
+                    ncopy_b(iu_b)=ncopy_b(iu_b)+1
+                    copy_idx_b(ncopy_b(iu_b),iu_b)=kb_b
+                end if
+            end do
+            !In-cell bonds (and same-shift boundary replicas)
+            do iu_b=1,ncenter
+                if (a(iu_b)%index==0) cycle
+                if (ishowhydrogen==0.and.a(iu_b)%index==1) cycle
+                do iv_b=iu_b+1,ncenter
+                    if (connmat(iu_b,iv_b)==0) cycle
+                    if (a(iv_b)%index==0) cycle
+                    if (ishowhydrogen==0.and.a(iv_b)%index==1) cycle
+                    do ic_b=1,ncopy_b(iu_b)
+                        i=copy_idx_b(ic_b,iu_b)
+                        do jc_b=1,ncopy_b(iv_b)
+                            j=copy_idx_b(jc_b,iv_b)
+                            if (all(sh_tmp_b(:,i)==sh_tmp_b(:,j))) then
+                                CALL TUBE3D(a_tmp(i)%x,a_tmp(i)%y,a_tmp(i)%z,a_tmp(j)%x,a_tmp(j)%y,a_tmp(j)%z,bondradius,nbres_b,nbres_b)
+                            end if
+                        end do
+                    end do
+                end do
+            end do
+            !Cross-cell boundary-atom bonds
+            if (nconn_pbc>0.and.allocated(conn_pbc_i)) then
+                do mb_b=1,nconn_pbc
+                    iu_b=conn_pbc_i(mb_b); iv_b=conn_pbc_j(mb_b); dsh_b=conn_pbc_sh(:,mb_b)
+                    if (iu_b<1.or.iu_b>ncenter.or.iv_b<1.or.iv_b>ncenter) cycle
+                    if (a(iu_b)%index==0.or.a(iv_b)%index==0) cycle
+                    if (ishowhydrogen==0.and.(a(iu_b)%index==1.or.a(iv_b)%index==1)) cycle
+                    do ic_b=1,ncopy_b(iu_b)
+                        i=copy_idx_b(ic_b,iu_b)
+                        do jc_b=1,ncopy_b(iv_b)
+                            j=copy_idx_b(jc_b,iv_b)
+                            if (all(sh_tmp_b(:,j)-sh_tmp_b(:,i)==dsh_b)) then
+                                CALL TUBE3D(a_tmp(i)%x,a_tmp(i)%y,a_tmp(i)%z,a_tmp(j)%x,a_tmp(j)%y,a_tmp(j)%z,bondradius,nbres_b,nbres_b)
+                            end if
+                        end do
+                    end do
+                end do
+            end if
+            deallocate(sh_tmp_b,ncopy_b,copy_idx_b)
+        else
+            do i=1,ncenter
+                do j=i+1,ncenter
+                    if (ishowhydrogen==0.and.(a(i)%index==1.or.a(j)%index==1)) cycle
+                    if (a(i)%index==0.or.a(j)%index==0) cycle !Never make Bq atoms bonding
+                    if (connmat(i,j)/=0) then
+                        if (ncenter<100.or.isavepic==1) then
+                            CALL TUBE3D(a(i)%x,a(i)%y,a(i)%z,a(j)%x,a(j)%y,a(j)%z,bondradius,20,20) !Resolution of 20,20 is visually perfect
+                        else if (ncenter<300) then
+                            CALL TUBE3D(a(i)%x,a(i)%y,a(i)%z,a(j)%x,a(j)%y,a(j)%z,bondradius,15,15)
+                        else
+                            CALL TUBE3D(a(i)%x,a(i)%y,a(i)%z,a(j)%x,a(j)%y,a(j)%z,bondradius,8,8)
+                        end if
+                    end if
+                end do
+            end do
+        end if
     else
 	    do i=1,ncenter_tmp
 		    do j=i+1,ncenter_tmp

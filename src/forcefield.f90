@@ -8,7 +8,7 @@
 !!
 !! Supported methods:
 !!   1. UFF     : Universal Force Field (Rappe et al., JACS 1992, 114, 10024),
-!!                full periodic table Z = 1..103, optional fixed-QEq electrostatics
+!!                full periodic table Z = 1..103, optional fixed-QEq/EQEq electrostatics
 !!   2. MMFF94  : Merck Molecular Force Field 94 (Halgren, JCC 1996, 17, 490-641),
 !!                organic elements (H,C,N,O,F,Si,P,S,Cl,Br,I) and selected ions
 !!   3. MMFF94s : Static variant of MMFF94 with planar conjugated nitrogens
@@ -1640,8 +1640,9 @@ type :: uff_model_t
     type(pair_list_t) :: excl
     real(wp) :: vdw_ron = 10.0_wp, vdw_rcut = 12.0_wp
     integer :: srad_vdw(3) = 0
-    ! Optional fixed-QEq electrostatics
+    ! Optional fixed-QEq / EQEq / external .chg electrostatics
     logical :: use_qeq = .false.
+    integer :: ichg_mode = 0 ! 0 = No, 1 = QEq, 2 = EQEq, 3 = External .chg
     real(wp), allocatable :: q_fixed(:)
     type(ewald_3d_t) :: ewald
 end type uff_model_t
@@ -1650,6 +1651,8 @@ end type uff_model_t
 type :: mmff_model_t
     logical :: ready = .false.
     logical :: is_94s = .false.
+    logical :: use_chg = .true.
+    integer :: ichg_mode = 1 ! 0 = No, 1 = MMFF94, 3 = External .chg
     integer :: natm = 0, pbc_dim = 0, nthr = 1
     real(wp) :: cellv_ang(3, 3) = 0.0_wp, ginv(3, 3) = 0.0_wp, cell_h(3) = 1.0D30
     integer, allocatable :: eleidx(:), mtype(:), vdw_da(:)
@@ -1704,6 +1707,7 @@ end type gaff_param_db_t
 type :: gaff_model_t
     logical :: ready = .false.
     logical :: use_chg = .true.
+    integer :: ichg_mode = 1 ! 0 = No, 1 = AM1-BCC/ABCG2, 3 = External .chg
     integer :: igaff_ver = 1 ! 1 = GAFF (AM1-BCC), 2 = GAFF2 (ABCG2)
     character(len=260) :: dat_path = ""
     integer :: natm = 0, pbc_dim = 0, nthr = 1
@@ -2503,7 +2507,8 @@ subroutine uff_free_model(mdl)
 implicit none
 type(uff_model_t), intent(inout) :: mdl
 mdl%ready = .false.
-mdl%natm = 0; mdl%nbond = 0; mdl%nang = 0; mdl%ntors = 0; mdl%ninv = 0; mdl%use_qeq = .false.
+mdl%natm = 0; mdl%nbond = 0; mdl%nang = 0; mdl%ntors = 0; mdl%ninv = 0
+mdl%use_qeq = .false.; mdl%ichg_mode = 0
 if (allocated(mdl%eleidx)) deallocate(mdl%eleidx)
 if (allocated(mdl%utype))  deallocate(mdl%utype)
 if (allocated(mdl%hyb))    deallocate(mdl%hyb)
@@ -2558,19 +2563,148 @@ call ewald_3d_free(mdl%ewald)
 end subroutine uff_free_model
 
 
+subroutine uff_perceive_conn_pbc(natm, eleidx, xyz_ang, pbc_dim, cellv_ang, ginv, cell_h, &
+                                 bond_scale, maxbond, nbond, b_i, b_j, b_shift, b_len, b_long, ierr)
+implicit none
+integer, intent(in) :: natm, eleidx(natm), pbc_dim, maxbond
+real(wp), intent(in) :: xyz_ang(3, natm), cellv_ang(3, 3), ginv(3, 3), cell_h(3), bond_scale
+integer, intent(out) :: nbond, b_i(maxbond), b_j(maxbond), b_shift(3, maxbond), ierr
+real(wp), intent(out) :: b_len(maxbond)
+logical, intent(out) :: b_long(maxbond)
+
+! Cordero 2008 covalent radii (Angstrom), matching Multiwfn define.f90 covr(1:103)
+real(wp), parameter :: covr_tab(103) = [ &
+  0.31_wp, 0.28_wp, 1.28_wp, 0.96_wp, 0.84_wp, 0.76_wp, 0.71_wp, 0.66_wp, 0.57_wp, 0.58_wp, & ! 1-10
+  1.66_wp, 1.41_wp, 1.21_wp, 1.11_wp, 1.07_wp, 1.05_wp, 1.02_wp, 1.06_wp, 2.03_wp, 1.76_wp, & ! 11-20
+  1.70_wp, 1.60_wp, 1.53_wp, 1.39_wp, 1.39_wp, 1.32_wp, 1.26_wp, 1.24_wp, 1.32_wp, 1.22_wp, & ! 21-30
+  1.22_wp, 1.20_wp, 1.19_wp, 1.20_wp, 1.20_wp, 1.16_wp, 2.20_wp, 1.95_wp, 1.90_wp, 1.75_wp, & ! 31-40
+  1.64_wp, 1.54_wp, 1.47_wp, 1.46_wp, 1.42_wp, 1.39_wp, 1.45_wp, 1.44_wp, 1.42_wp, 1.39_wp, & ! 41-50
+  1.39_wp, 1.38_wp, 1.39_wp, 1.40_wp, 2.44_wp, 2.15_wp, 2.07_wp, 2.04_wp, 2.03_wp, 2.01_wp, & ! 51-60
+  1.99_wp, 1.98_wp, 1.98_wp, 1.96_wp, 1.94_wp, 1.92_wp, 1.92_wp, 1.89_wp, 1.90_wp, 1.87_wp, & ! 61-70
+  1.87_wp, 1.75_wp, 1.70_wp, 1.62_wp, 1.51_wp, 1.44_wp, 1.41_wp, 1.36_wp, 1.36_wp, 1.32_wp, & ! 71-80
+  1.45_wp, 1.46_wp, 1.48_wp, 1.40_wp, 1.50_wp, 1.50_wp, 2.60_wp, 2.21_wp, 2.15_wp, 2.06_wp, & ! 81-90
+  2.00_wp, 1.96_wp, 1.90_wp, 1.87_wp, 1.80_wp, 1.69_wp, 1.50_wp, 1.50_wp, 1.50_wp, 1.50_wp, & ! 91-100
+  1.50_wp, 1.50_wp, 1.50_wp ]
+
+integer :: i, j, p, q, s_rad(3), s0(3), s(3), ds1, ds2, ds3
+real(wp) :: r1(natm), scale_eff, max_rcut, rcut, rcut2, dr0(3), dvec(3), proj(3), f_p, d2, d
+logical :: canon_pos
+
+nbond = 0; ierr = 0
+scale_eff = bond_scale
+if (scale_eff <= 0.0_wp) scale_eff = 1.15_wp
+
+max_rcut = 0.0_wp
+do i = 1, natm
+    if (eleidx(i) >= 1 .and. eleidx(i) <= 103) then
+        r1(i) = covr_tab(eleidx(i))
+    else
+        r1(i) = 1.50_wp
+    end if
+    max_rcut = max(max_rcut, 2.0_wp * scale_eff * r1(i))
+end do
+
+if (pbc_dim == 0) then
+    do i = 1, natm - 1
+        do j = i + 1, natm
+            rcut = scale_eff * (r1(i) + r1(j))
+            rcut2 = rcut * rcut
+            dr0(:) = xyz_ang(:, j) - xyz_ang(:, i)
+            d2 = dr0(1)*dr0(1) + dr0(2)*dr0(2) + dr0(3)*dr0(3)
+            if (d2 < 0.0625_wp) then
+                ierr = 2; return
+            end if
+            if (d2 >= rcut2) cycle
+            d = sqrt(d2)
+            if (d < 0.40_wp) cycle
+            if (nbond >= maxbond) then
+                ierr = 3; return
+            end if
+            nbond = nbond + 1
+            b_i(nbond) = i; b_j(nbond) = j; b_shift(:, nbond) = 0
+            b_len(nbond) = d; b_long(nbond) = .false.
+        end do
+    end do
+else
+    s_rad = 0
+    do p = 1, pbc_dim
+        s_rad(p) = ceiling(max_rcut / max(0.5_wp, cell_h(p))) + 1
+    end do
+    do i = 1, natm
+        do j = i, natm
+            rcut = scale_eff * (r1(i) + r1(j))
+            rcut2 = rcut * rcut
+            dr0(:) = xyz_ang(:, j) - xyz_ang(:, i)
+            s0 = 0
+            if (i /= j) then
+                proj = 0.0_wp
+                do q = 1, pbc_dim
+                    proj(q) = dot_product(cellv_ang(:, q), dr0)
+                end do
+                do p = 1, pbc_dim
+                    f_p = 0.0_wp
+                    do q = 1, pbc_dim
+                        f_p = f_p + ginv(p, q) * proj(q)
+                    end do
+                    s0(p) = -nint(f_p)
+                end do
+            end if
+            do ds3 = -s_rad(3), s_rad(3)
+                s(3) = s0(3) + ds3
+                do ds2 = -s_rad(2), s_rad(2)
+                    s(2) = s0(2) + ds2
+                    do ds1 = -s_rad(1), s_rad(1)
+                        s(1) = s0(1) + ds1
+                        if (i == j) then
+                            canon_pos = .false.
+                            if (s(1) > 0) then
+                                canon_pos = .true.
+                            else if (s(1) == 0 .and. s(2) > 0) then
+                                canon_pos = .true.
+                            else if (s(1) == 0 .and. s(2) == 0 .and. s(3) > 0) then
+                                canon_pos = .true.
+                            end if
+                            if (.not. canon_pos) cycle
+                        end if
+                        dvec(:) = dr0(:)
+                        do p = 1, pbc_dim
+                            if (s(p) /= 0) dvec(:) = dvec(:) + real(s(p), wp) * cellv_ang(:, p)
+                        end do
+                        d2 = dvec(1)*dvec(1) + dvec(2)*dvec(2) + dvec(3)*dvec(3)
+                        if (d2 < 0.0625_wp) then
+                            ierr = 2; return
+                        end if
+                        if (d2 >= rcut2) cycle
+                        d = sqrt(d2)
+                        if (d < 0.40_wp) cycle
+                        if (nbond >= maxbond) then
+                            ierr = 3; return
+                        end if
+                        nbond = nbond + 1
+                        b_i(nbond) = i; b_j(nbond) = j; b_shift(:, nbond) = s(:)
+                        b_len(nbond) = d; b_long(nbond) = .false.
+                    end do
+                end do
+            end do
+        end do
+    end do
+end if
+end subroutine uff_perceive_conn_pbc
+
+
 subroutine uff_perceive_topology(natm, eleidx, xyz_ang, chgnet_int, pbc_dim, &
                                  cellv_ang, ginv, cell_h, use_conn_in, conn_dim, conn_in, &
-                                 nbond, bi, bj, bsh, bo_kek, atm_arom, bnd_arom, ierr)
+                                 bond_scale, nbond, bi, bj, bsh, bo_kek, atm_arom, bnd_arom, ierr)
 implicit none
 integer, intent(in) :: natm, eleidx(natm), chgnet_int, pbc_dim, conn_dim
-real(wp), intent(in) :: xyz_ang(3, natm), cellv_ang(3, 3), ginv(3, 3), cell_h(3)
+real(wp), intent(in) :: xyz_ang(3, natm), cellv_ang(3, 3), ginv(3, 3), cell_h(3), bond_scale
 logical, intent(in) :: use_conn_in
 integer(2), intent(in) :: conn_in(conn_dim, conn_dim)
 integer, intent(out) :: nbond, ierr
 integer, allocatable, intent(out) :: bi(:), bj(:), bsh(:,:), bo_kek(:)
 logical, allocatable, intent(out) :: atm_arom(:), bnd_arom(:)
 
-integer :: maxbond, i, j, k, k2, u, v, p, n_xcell, ierr_c, nb_org
+integer :: maxbond, i, j, k, k2, u, v, p, ierr_c, nb_org
 integer :: maxnb, maxring, maxrlen, nring, warn_mask, q_nat, q_try
 logical :: has_conn_bonds, has_metal, axis_bonded(3), axis_self(3), axis_multi(3)
 integer :: rep(3), rep_min(3), n_cells, best_p
@@ -2592,7 +2726,7 @@ real(wp), allocatable :: xyz_sup(:,:), blen_sup(:)
 logical, allocatable :: blong_sup(:), aar1_s(:), aar2_s(:), aar3_s(:), rar1_s(:), rar2_s(:), bar12_s(:)
 real(wp) :: cellv_sup(3, 3), shift_vec(3), dvec(3)
 
-ierr = 0; nbond = 0; maxnb = 12; maxrlen = 32; maxbond = max(64, 12 * natm)
+ierr = 0; nbond = 0; maxnb = 16; maxrlen = 32; maxbond = max(64, 12 * natm)
 allocate(b_i_tmp(maxbond), b_j_tmp(maxbond), b_sh_tmp(3, maxbond), b_len_tmp(maxbond), b_long_tmp(maxbond))
 b_i_tmp = 0; b_j_tmp = 0; b_sh_tmp = 0; b_len_tmp = 0.0_wp; b_long_tmp = .false.
 
@@ -2667,9 +2801,8 @@ if (has_conn_bonds) then
     return
 end if
 
-call mmff94_perceive_conn_pbc(natm, eleidx, xyz_ang, .false., &
-     pbc_dim, cellv_ang, ginv, cell_h, .false., 1, conn_in(1:1, 1:1), maxbond, &
-     nbond, b_i_tmp, b_j_tmp, b_sh_tmp, b_len_tmp, b_long_tmp, n_xcell, ierr_c)
+call uff_perceive_conn_pbc(natm, eleidx, xyz_ang, pbc_dim, cellv_ang, ginv, cell_h, &
+     bond_scale, maxbond, nbond, b_i_tmp, b_j_tmp, b_sh_tmp, b_len_tmp, b_long_tmp, ierr_c)
 if (ierr_c /= 0) then
     ierr = ierr_c; deallocate(b_i_tmp, b_j_tmp, b_sh_tmp, b_len_tmp, b_long_tmp); return
 end if
@@ -2881,14 +3014,15 @@ end subroutine uff_perceive_topology
 
 subroutine uff_setup_model(natm, eleidx, xyz_bohr, pbc_dim_in, cellv_bohr, &
                            use_conn_in, conn_dim, conn_in, chgnet_int, &
-                           use_qeq, vdw_rcut_ang, nthr, mdl, ierr)
+                           ichg_mode, vdw_rcut_ang, bond_scale, nthr, mdl, ierr, q_ext_in)
 implicit none
-integer, intent(in) :: natm, eleidx(natm), pbc_dim_in, conn_dim, chgnet_int, nthr
-real(wp), intent(in) :: xyz_bohr(3, natm), cellv_bohr(3, 3), vdw_rcut_ang
-logical, intent(in) :: use_conn_in, use_qeq
+integer, intent(in) :: natm, eleidx(natm), pbc_dim_in, conn_dim, chgnet_int, ichg_mode, nthr
+real(wp), intent(in) :: xyz_bohr(3, natm), cellv_bohr(3, 3), vdw_rcut_ang, bond_scale
+logical, intent(in) :: use_conn_in
 integer(2), intent(in) :: conn_in(conn_dim, conn_dim)
 type(uff_model_t), intent(out) :: mdl
 integer, intent(out) :: ierr
+real(wp), intent(in), optional :: q_ext_in(natm)
 
 type(uff_ptype_t) :: ptab(N_UFF_TYPES)
 real(wp) :: xyz_ang(3, natm), cellv_ang(3, 3), ginv(3, 3), cell_h(3)
@@ -2898,12 +3032,12 @@ integer :: maxnb_loc, t_idx, n_dbl, n_trp, n_arom_b, na_c, nt_c, ni_c, nt_per_b
 integer :: ib1, ib2, sh_ji(3), sh_jk(3), sh_kl(3), sh_ik(3), hyb_j, hyb_k, n_fold, zj, zk, c_ord
 integer, allocatable :: bi(:), bj(:), bsh(:,:), bo_kek(:)
 logical, allocatable :: atm_arom(:), bnd_arom(:), is_res_atm(:), is_amide_n(:)
-integer, allocatable :: deg(:), adj_atm(:,:), adj_bnd(:,:), adj_sh(:,:,:)
+integer, allocatable :: deg(:), deg_org(:), adj_atm(:,:), adj_bnd(:,:), adj_sh(:,:,:)
 integer, allocatable :: tmp_ex_n(:), tmp_ex_j(:,:), tmp_ex_s(:,:,:)
 real(wp), allocatable :: b_bo(:)
 real(wp) :: ri, rj, rbo, ren, r0, r_ij0, r_jk0, r_ik0, th0, cth0, sth0, kij, k_ang
 real(wp) :: c0, c1, c2, v_bar, vj_eff, vk_eff, bo_jk, s_phi, k_inv, cosw0
-integer, parameter :: maxele_qeq = 150, ex_cap = 128
+integer, parameter :: maxele_qeq = 150, ex_cap = 512
 integer :: nparm_q(maxele_qeq), ncyc_q, nclamped_q, ierr_q
 real(wp) :: chiparm_q(maxele_qeq), Jparm_q(maxele_qeq), Rparm_q(maxele_qeq)
 real(wp) :: qmin_q(maxele_qeq), qmax_q(maxele_qeq), chieq_q
@@ -2942,12 +3076,12 @@ end if
 
 call uff_perceive_topology(natm, eleidx, xyz_ang, chgnet_int, pbc_dim, &
                            cellv_ang, ginv, cell_h, use_conn_in, conn_dim, conn_in, &
-                           nbond, bi, bj, bsh, bo_kek, atm_arom, bnd_arom, ierr)
+                           bond_scale, nbond, bi, bj, bsh, bo_kek, atm_arom, bnd_arom, ierr)
 if (ierr /= 0) return
 
-maxnb_loc = 16
-allocate(deg(natm), adj_atm(maxnb_loc, natm), adj_bnd(maxnb_loc, natm), adj_sh(3, maxnb_loc, natm))
-deg = 0; adj_atm = 0; adj_bnd = 0; adj_sh = 0
+maxnb_loc = 24
+allocate(deg(natm), deg_org(natm), adj_atm(maxnb_loc, natm), adj_bnd(maxnb_loc, natm), adj_sh(3, maxnb_loc, natm))
+deg = 0; deg_org = 0; adj_atm = 0; adj_bnd = 0; adj_sh = 0
 do k = 1, nbond
     u = bi(k); v = bj(k)
     if (deg(u) < maxnb_loc) then
@@ -2956,6 +3090,8 @@ do k = 1, nbond
     if (deg(v) < maxnb_loc) then
         deg(v) = deg(v) + 1; adj_atm(deg(v), v) = u; adj_bnd(deg(v), v) = k; adj_sh(:, deg(v), v) = -bsh(:, k)
     end if
+    if (uff_is_organic_maingroup(eleidx(v))) deg_org(u) = deg_org(u) + 1
+    if (uff_is_organic_maingroup(eleidx(u))) deg_org(v) = deg_org(v) + 1
 end do
 
 allocate(b_bo(max(1, nbond)), is_res_atm(natm), is_amide_n(natm))
@@ -2968,18 +3104,22 @@ do k = 1, nbond
     end if
 end do
 
+! Symmetrize free and metal-coordinated carboxylate (-COO-) and nitro (-NO2) resonance
 do i = 1, natm
     if ((eleidx(i) == 6 .or. eleidx(i) == 7) .and. deg(i) == 3) then
         n_term_o = 0
         do m = 1, deg(i)
             v = adj_atm(m, i)
-            if (eleidx(v) == 8 .and. deg(v) == 1) n_term_o = n_term_o + 1
+            if (eleidx(v) == 8 .and. deg_org(v) == 1) n_term_o = n_term_o + 1
         end do
         if (n_term_o == 2) then
             is_res_atm(i) = .true.
             do m = 1, deg(i)
                 v = adj_atm(m, i)
-                if (eleidx(v) == 8 .and. deg(v) == 1) b_bo(adj_bnd(m, i)) = 1.5_wp
+                if (eleidx(v) == 8 .and. deg_org(v) == 1) then
+                    is_res_atm(v) = .true.
+                    b_bo(adj_bnd(m, i)) = 1.5_wp
+                end if
             end do
         end if
     end if
@@ -3047,7 +3187,7 @@ do i = 1, natm
         else; t_idx = uff_lookup_label(ptab, "N_3"); end if
     case (8)
         if (n_trp >= 1) then; t_idx = uff_lookup_label(ptab, "O_1")
-        else if (atm_arom(i)) then; t_idx = uff_lookup_label(ptab, "O_R")
+        else if (atm_arom(i) .or. is_res_atm(i)) then; t_idx = uff_lookup_label(ptab, "O_R")
         else if (n_dbl >= 1 .or. (deg_i == 1 .and. n_arom_b >= 1)) then; t_idx = uff_lookup_label(ptab, "O_2")
         else if (n_si_nb >= 2) then; t_idx = uff_lookup_label(ptab, "O_3_z")
         else; t_idx = uff_lookup_label(ptab, "O_3"); end if
@@ -3111,8 +3251,17 @@ allocate(mdl%a_k(max(1, na_c)), mdl%a_c0(max(1, na_c)), mdl%a_c1(max(1, na_c)), 
 na_c = 0
 do j = 1, natm
     if (deg(j) < 2) cycle
-    th0 = mdl%theta0(j); cth0 = cos(th0); sth0 = sin(th0)
+    th0 = mdl%theta0(j)
     c_ord = ptab(mdl%utype(j))%coord_ang
+    if (deg(j) == 6) then
+        ! Octahedral 6-coordinate center (e.g., rock-salt MgO/NaCl, MO6): 90/180 deg equilibrium
+        c_ord = 4; th0 = 90.0_wp * deg2rad_ff
+    else if (deg(j) == 4 .and. (eleidx(j) == 8 .or. eleidx(j) == 7 .or. &
+             eleidx(j) == 9 .or. eleidx(j) == 17 .or. eleidx(j) == 35 .or. eleidx(j) == 53)) then
+        ! Tetrahedral 4-coordinate bridging center (e.g., mu4-O in MOF-5/ZnO, NH4+, CaF2)
+        c_ord = 0; th0 = 109.47_wp * deg2rad_ff
+    end if
+    cth0 = cos(th0); sth0 = sin(th0)
     if (c_ord == 0 .and. abs(sth0) < 1.0D-4) c_ord = 1
     do p = 1, deg(j) - 1
         i = adj_atm(p, j); ib1 = adj_bnd(p, j); sh_ji = adj_sh(:, p, j); r_ij0 = mdl%b_r0(ib1)
@@ -3204,6 +3353,9 @@ do b = 1, nbond
             (hyb_k == 3 .and. uff_is_group16(zk) .and. .not. uff_is_group16(zj))) then
             v_bar = 5.0_wp * sqrt(max(0.0_wp, mdl%Uj(j) * mdl%Uj(k))) * (1.0_wp + 4.18_wp * log(max(0.5_wp, bo_jk)))
             n_fold = 2; s_phi = 1.0_wp
+        else if (.not. uff_is_organic_maingroup(zj) .or. .not. uff_is_organic_maingroup(zk)) then
+            ! Standard UFF assigns zero intrinsic torsional barrier to metal-ligand bonds
+            v_bar = 0.0_wp
         else if (((hyb_j == 2 .or. hyb_j == 7) .and. j_has_sp2) .or. &
                  ((hyb_k == 2 .or. hyb_k == 7) .and. k_has_sp2)) then
             v_bar = 2.0_wp; n_fold = 3; s_phi = -1.0_wp
@@ -3248,7 +3400,8 @@ do i = 1, natm
         is_pyram = .false.; cosw0 = 1.0_wp; k_inv = 6.0_wp / 3.0_wp
         if (z == 6) then
             do m = 1, 3
-                if (trim(mdl%tlabel(adj_atm(m, i))) == "O_2") k_inv = 50.0_wp / 3.0_wp
+                if (trim(mdl%tlabel(adj_atm(m, i))) == "O_2" .or. &
+                    trim(mdl%tlabel(adj_atm(m, i))) == "O_R") k_inv = 50.0_wp / 3.0_wp
             end do
         end if
     else if (z == 15 .or. z == 33 .or. z == 51 .or. z == 83) then
@@ -3287,33 +3440,62 @@ end do
 call pair_list_finalize(natm, ex_cap, tmp_ex_n, tmp_ex_j, tmp_ex_s, mdl%excl)
 deallocate(tmp_ex_n, tmp_ex_j, tmp_ex_s)
 
-! Optional fixed QEq electrostatics
-mdl%use_qeq = use_qeq
-if (use_qeq) then
-    allocate(mdl%q_fixed(natm), clamped_q(natm))
-    call genQEqparm(1, nparm_q, chiparm_q, Jparm_q, Rparm_q, qmin_q, qmax_q)
-    call calcQEq_core(natm, eleidx, xyz_bohr, maxele_qeq, nparm_q, chiparm_q, Jparm_q, Rparm_q, &
-                      qmin_q, qmax_q, real(chgnet_int, wp), 0.5_wp, 1.0_wp, 1, 1, pbc_dim, &
-                      cellv_bohr, 200, 1.0D-6, b2a_ff, au2eV_ff, mdl%nthr, 0, &
-                      mdl%q_fixed, chieq_q, ncyc_q, clamped_q, nclamped_q, ierr_q)
-    deallocate(clamped_q)
+! Optional fixed QEq / EQEq / external .chg electrostatics (ichg_mode: 0 = No, 1 = QEq, 2 = EQEq, 3 = External .chg)
+mdl%ichg_mode = ichg_mode
+mdl%use_qeq = (ichg_mode == 1 .or. ichg_mode == 2 .or. ichg_mode == 3)
+if (mdl%use_qeq) then
+    allocate(mdl%q_fixed(natm))
+    ierr_q = 0
+    if (ichg_mode == 3) then
+        if (.not. present(q_ext_in)) then
+            ierr = 8; call uff_free_model(mdl)
+            deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, deg_org, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
+            return
+        end if
+        mdl%q_fixed = q_ext_in
+    else if (ichg_mode == 2) then
+        call genEQeqparm(chiparm_q, Jparm_q)
+        do i = 1, natm
+            if (eleidx(i) < 1 .or. eleidx(i) > maxele_qeq) then
+                ierr = 7; call uff_free_model(mdl)
+                deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, deg_org, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
+                return
+            end if
+            if (Jparm_q(eleidx(i)) <= 0.0_wp) then
+                ierr = 7; call uff_free_model(mdl)
+                deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, deg_org, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
+                return
+            end if
+        end do
+        call calcEQeq_core(natm, eleidx, xyz_bohr, maxele_qeq, chiparm_q, Jparm_q, &
+                           real(chgnet_int, wp), pbc_dim, cellv_bohr, b2a_ff, mdl%nthr, &
+                           mdl%q_fixed, chieq_q, ierr_q)
+    else
+        allocate(clamped_q(natm))
+        call genQEqparm(1, nparm_q, chiparm_q, Jparm_q, Rparm_q, qmin_q, qmax_q)
+        call calcQEq_core(natm, eleidx, xyz_bohr, maxele_qeq, nparm_q, chiparm_q, Jparm_q, Rparm_q, &
+                          qmin_q, qmax_q, real(chgnet_int, wp), 0.5_wp, 1.0_wp, 1, 1, pbc_dim, &
+                          cellv_bohr, 200, 1.0D-6, b2a_ff, au2eV_ff, mdl%nthr, 0, &
+                          mdl%q_fixed, chieq_q, ncyc_q, clamped_q, nclamped_q, ierr_q)
+        deallocate(clamped_q)
+    end if
     if (ierr_q /= 0) then
         ierr = 6; call uff_free_model(mdl)
-        deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
+        deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, deg_org, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
         return
     end if
     if (pbc_dim == 2 .or. pbc_dim == 3) then
         call ewald_3d_setup(natm, pbc_dim, cellv_ang, xyz_ang, mdl%q_fixed, coul_uff_ka, mdl%ewald, ierr)
         if (ierr /= 0) then
             call uff_free_model(mdl)
-            deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
+            deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, deg_org, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
             return
         end if
     end if
 end if
 
 mdl%ready = .true.
-deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
+deallocate(bi, bj, bsh, bo_kek, atm_arom, bnd_arom, deg, deg_org, adj_atm, adj_bnd, adj_sh, b_bo, is_res_atm, is_amide_n)
 
 contains
     subroutine add_ex(ia, ib, sh_ab)
@@ -3625,7 +3807,7 @@ end subroutine uff_eval_energy_grad
 subroutine mmff_free_model(mdl)
 implicit none
 type(mmff_model_t), intent(inout) :: mdl
-mdl%ready = .false.; mdl%is_94s = .false.
+mdl%ready = .false.; mdl%is_94s = .false.; mdl%use_chg = .true.; mdl%ichg_mode = 1
 mdl%natm = 0; mdl%nbond = 0; mdl%nang = 0; mdl%ntors = 0; mdl%noop = 0
 if (allocated(mdl%eleidx))   deallocate(mdl%eleidx)
 if (allocated(mdl%mtype))    deallocate(mdl%mtype)
@@ -4098,14 +4280,15 @@ end subroutine mmff_lookup_tor
 !!            5: invalid or degenerate periodic cell vectors
 subroutine mmff_setup_model(natm, eleidx, xyz_bohr, pbc_dim_in, cellv_bohr, &
                             use_conn_in, conn_dim, conn_in, chgnet_int, &
-                            is_94s, vdw_rcut_ang, nthr, mdl, ierr)
+                            is_94s, ichg_mode, vdw_rcut_ang, nthr, mdl, ierr, q_ext_in)
 implicit none
-integer, intent(in) :: natm, eleidx(natm), pbc_dim_in, conn_dim, chgnet_int, nthr
+integer, intent(in) :: natm, eleidx(natm), pbc_dim_in, conn_dim, chgnet_int, ichg_mode, nthr
 real(wp), intent(in) :: xyz_bohr(3, natm), cellv_bohr(3, 3), vdw_rcut_ang
 logical, intent(in) :: use_conn_in, is_94s
 integer(2), intent(in) :: conn_in(conn_dim, conn_dim)
 type(mmff_model_t), intent(out) :: mdl
 integer, intent(out) :: ierr
+real(wp), intent(in), optional :: q_ext_in(natm)
 
 integer :: prop_tab(8, 99), maxbond, nbond, pbc_dim, warn_mask, q_nat, npbci_fb, n_xcell, ierr_m
 real(wp) :: pbci_tab(99), fcadj_tab(99), bci_tab(0:1, 99, 99)
@@ -4157,7 +4340,7 @@ end if
 
 call mmff94_load_params(prop_tab, pbci_tab, fcadj_tab, bci_tab, bci_has, sym_tab)
 
-mdl%is_94s = is_94s
+mdl%is_94s = is_94s; mdl%ichg_mode = ichg_mode; mdl%use_chg = (ichg_mode /= 0)
 mdl%natm = natm; mdl%pbc_dim = pbc_dim; mdl%nthr = max(1, nthr)
 mdl%cellv_ang = cellv_ang; mdl%ginv = ginv; mdl%cell_h = cell_h
 mdl%vdw_rcut = max(6.0_wp, vdw_rcut_ang); mdl%vdw_ron = max(4.0_wp, mdl%vdw_rcut - 2.0_wp)
@@ -4170,7 +4353,19 @@ end if
 
 allocate(mdl%eleidx(natm), mdl%mtype(natm), mdl%q_atm(natm))
 allocate(mdl%vdw_al(natm), mdl%vdw_ne(natm), mdl%vdw_rstar(natm), mdl%vdw_gi(natm), mdl%vdw_da(natm))
-mdl%eleidx = eleidx; mdl%mtype = mtype; mdl%q_atm = qarr
+mdl%eleidx = eleidx; mdl%mtype = mtype
+if (ichg_mode == 0) then
+    mdl%q_atm = 0.0_wp
+else if (ichg_mode == 3) then
+    if (.not. present(q_ext_in)) then
+        ierr = 8; call mmff_free_model(mdl)
+        deallocate(b_i, b_j, b_shift, bo_kek, atm_arom, bnd_arom, b_long, fchg_int, mtype, mmff_fchg, qarr)
+        return
+    end if
+    mdl%q_atm = q_ext_in
+else
+    mdl%q_atm = qarr
+end if
 do i = 1, natm
     ti = mtype(i)
     mdl%vdw_al(i) = mmff_vdw_al(ti)
@@ -4381,7 +4576,7 @@ call build_excl_and_p14(natm, nbond, b_i, b_j, b_shift, maxnb_loc, deg, adj_atm,
                         mdl%nang, mdl%ai, mdl%ak, mdl%ash_ji, mdl%ash_jk, mdl%excl, mdl%p14)
 
 ! Step 8: Setup Ewald for 2D/3D PBC electrostatics
-if (pbc_dim == 2 .or. pbc_dim == 3) then
+if (mdl%use_chg .and. (pbc_dim == 2 .or. pbc_dim == 3)) then
     call ewald_3d_setup(natm, pbc_dim, cellv_ang, xyz_ang, mdl%q_atm, coul_mmff_ka, mdl%ewald, ierr)
     if (ierr /= 0) then
         call mmff_free_model(mdl)
@@ -4780,12 +4975,14 @@ else
 
     ! Bare periodic Coulomb (1D lattice sum or 2D/3D Ewald)
     e_bare_pbc = 0.0_wp
-    if (mdl%pbc_dim == 1) then
-        call eval_coul1d_bare(natm, mdl%cellv_ang, xyz_ang, mdl%q_atm, coul_mmff_ka, &
-                             mdl%excl, mdl%nthr, e_bare_pbc, g_ang)
-    else if (mdl%ewald%ok) then
-        call eval_ewald3d_bare(natm, mdl%pbc_dim, mdl%cellv_ang, xyz_ang, mdl%q_atm, coul_mmff_ka, &
-                               mdl%excl, mdl%ewald, mdl%nthr, e_bare_pbc, g_ang)
+    if (mdl%use_chg) then
+        if (mdl%pbc_dim == 1) then
+            call eval_coul1d_bare(natm, mdl%cellv_ang, xyz_ang, mdl%q_atm, coul_mmff_ka, &
+                                 mdl%excl, mdl%nthr, e_bare_pbc, g_ang)
+        else if (mdl%ewald%ok) then
+            call eval_ewald3d_bare(natm, mdl%pbc_dim, mdl%cellv_ang, xyz_ang, mdl%q_atm, coul_mmff_ka, &
+                                   mdl%excl, mdl%ewald, mdl%nthr, e_bare_pbc, g_ang)
+        end if
     end if
     e_elec = e_bare_pbc + e_buf_corr
 
@@ -4847,7 +5044,7 @@ end subroutine gaff_free_db
 subroutine gaff_free_model(mdl)
 implicit none
 type(gaff_model_t), intent(inout) :: mdl
-mdl%ready = .false.; mdl%use_chg = .true.; mdl%igaff_ver = 1; mdl%dat_path = ""
+mdl%ready = .false.; mdl%use_chg = .true.; mdl%ichg_mode = 1; mdl%igaff_ver = 1; mdl%dat_path = ""
 mdl%natm = 0; mdl%pbc_dim = 0; mdl%nthr = 1
 mdl%cellv_ang = 0.0_wp; mdl%ginv = 0.0_wp; mdl%cell_h = 1.0D30
 mdl%nbond = 0; mdl%nang = 0; mdl%ntors = 0; mdl%nimp = 0
@@ -6207,14 +6404,15 @@ end subroutine gaff_lookup_imp
 !!           12: AM1-BCC / ABCG2 charge failure (or infinite covalent PBC)
 subroutine gaff_setup_model(igaff_ver, natm, eleidx, xyz_bohr, pbc_dim_in, cellv_bohr, &
                             use_conn_in, conn_dim, conn_in, chgnet_int, &
-                            use_chg, vdw_rcut_ang, nthr, mdl, ierr)
+                            ichg_mode, vdw_rcut_ang, nthr, mdl, ierr, q_ext_in)
 implicit none
-integer, intent(in) :: igaff_ver, natm, eleidx(natm), pbc_dim_in, conn_dim, chgnet_int, nthr
+integer, intent(in) :: igaff_ver, natm, eleidx(natm), pbc_dim_in, conn_dim, chgnet_int, ichg_mode, nthr
 real(wp), intent(in) :: xyz_bohr(3, natm), cellv_bohr(3, 3), vdw_rcut_ang
-logical, intent(in) :: use_conn_in, use_chg
+logical, intent(in) :: use_conn_in
 integer(2), intent(in) :: conn_in(conn_dim, conn_dim)
 type(gaff_model_t), intent(out) :: mdl
 integer, intent(out) :: ierr
+real(wp), intent(in), optional :: q_ext_in(natm)
 
 integer, parameter :: maxnb_loc = 12
 type(gaff_param_db_t) :: db
@@ -6259,7 +6457,13 @@ do i = 1, natm
     else if (.not. db%has_vdw(tid(i))) then; ierr = 1; exit; end if
 end do
 if (ierr == 0) then
-    if (use_chg) then
+    if (ichg_mode == 3) then
+        if (.not. present(q_ext_in)) then
+            ierr = 8
+        else
+            q_bcc = q_ext_in; mdl%scf_all_conv = .true.
+        end if
+    else if (ichg_mode /= 0) then
         call gaff_compute_bcc_charges(igaff_ver, natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                                       nbond, b_i, b_j, b_shift, bo_kek, fchg, chgnet_int, &
                                       q_bcc, mdl%scf_all_conv, ierr)
@@ -6272,7 +6476,7 @@ if (ierr /= 0) then
 end if
 
 ! Initialize metadata, non-bonded parameters & PBC-aware adjacency
-mdl%igaff_ver = igaff_ver; mdl%use_chg = use_chg; mdl%dat_path = trim(dat_path)
+mdl%igaff_ver = igaff_ver; mdl%ichg_mode = ichg_mode; mdl%use_chg = (ichg_mode /= 0); mdl%dat_path = trim(dat_path)
 mdl%natm = natm; mdl%pbc_dim = pbc_dim; mdl%nthr = max(1, nthr)
 mdl%cellv_ang = cellv_ang; mdl%ginv = ginv; mdl%cell_h = cell_h
 mdl%vdw_rcut = max(6.0_wp, vdw_rcut_ang); mdl%vdw_ron = max(4.0_wp, mdl%vdw_rcut - 2.0_wp)
@@ -6395,7 +6599,7 @@ mdl%nimp = ni_c
 ! Step 7: Shared 1-2/1-3 exclusions, 1-4 pairs, and 2D/3D Ewald setup
 call build_excl_and_p14(natm, nbond, b_i, b_j, b_shift, maxnb_loc, deg, adj_atm, adj_bnd, adj_sh, &
                         mdl%nang, mdl%ai, mdl%ak, mdl%ash_ji, mdl%ash_jk, mdl%excl, mdl%p14)
-if (use_chg .and. (pbc_dim == 2 .or. pbc_dim == 3)) then
+if (mdl%use_chg .and. (pbc_dim == 2 .or. pbc_dim == 3)) then
     call ewald_3d_setup(natm, pbc_dim, cellv_ang, xyz_ang, mdl%q_atm, coul_gaff_ka, mdl%ewald, ierr)
     if (ierr /= 0) then
         call gaff_free_model(mdl); call gaff_free_db(db)
@@ -7534,40 +7738,46 @@ end subroutine ff_free
 !!---- Unified setup entry point for any supported force field
 subroutine ff_setup(imethod, natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                     use_conn_in, conn_dim, conn_in, chgnet_int, &
-                    use_qeq, vdw_rcut_ang, nthr, ff, ierr)
+                    ichg_mode, vdw_rcut_ang, nthr, ff, ierr, bond_scale_in, q_ext_in)
 implicit none
-integer, intent(in) :: imethod, natm, eleidx(natm), pbc_dim, conn_dim, chgnet_int, nthr
+integer, intent(in) :: imethod, natm, eleidx(natm), pbc_dim, conn_dim, chgnet_int, ichg_mode, nthr
 real(wp), intent(in) :: xyz_bohr(3, natm), cellv_bohr(3, 3), vdw_rcut_ang
-logical, intent(in) :: use_conn_in, use_qeq
+logical, intent(in) :: use_conn_in
 integer(2), intent(in) :: conn_in(conn_dim, conn_dim)
 type(ff_engine_t), intent(out) :: ff
 integer, intent(out) :: ierr
+real(wp), intent(in), optional :: bond_scale_in, q_ext_in(natm)
+real(wp) :: bond_scale
 
 call ff_free(ff)
 ff%imethod = imethod; ff%natm = natm; ff%pbc_dim = pbc_dim
 ierr = 0
+bond_scale = 1.15_wp
+if (present(bond_scale_in)) then
+    if (bond_scale_in > 0.0_wp) bond_scale = bond_scale_in
+end if
 
 select case (imethod)
-case (1) ! UFF
+case (1) ! UFF (ichg_mode: 0 = No, 1 = QEq, 2 = EQEq, 3 = External .chg)
     call uff_setup_model(natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                          use_conn_in, conn_dim, conn_in, chgnet_int, &
-                         use_qeq, vdw_rcut_ang, nthr, ff%uff, ierr)
-case (2) ! MMFF94
+                         ichg_mode, vdw_rcut_ang, bond_scale, nthr, ff%uff, ierr, q_ext_in)
+case (2) ! MMFF94 (ichg_mode: 0 = No, 1 = MMFF94, 3 = External .chg)
     call mmff_setup_model(natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                           use_conn_in, conn_dim, conn_in, chgnet_int, &
-                          .false., vdw_rcut_ang, nthr, ff%mmff, ierr)
-case (3) ! MMFF94s
+                          .false., ichg_mode, vdw_rcut_ang, nthr, ff%mmff, ierr, q_ext_in)
+case (3) ! MMFF94s (ichg_mode: 0 = No, 1 = MMFF94, 3 = External .chg)
     call mmff_setup_model(natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                           use_conn_in, conn_dim, conn_in, chgnet_int, &
-                          .true., vdw_rcut_ang, nthr, ff%mmff, ierr)
-case (4) ! GAFF (optional AM1-BCC)
+                          .true., ichg_mode, vdw_rcut_ang, nthr, ff%mmff, ierr, q_ext_in)
+case (4) ! GAFF (ichg_mode: 0 = No, 1 = AM1-BCC, 3 = External .chg)
     call gaff_setup_model(1, natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                           use_conn_in, conn_dim, conn_in, chgnet_int, &
-                          use_qeq, vdw_rcut_ang, nthr, ff%gaff, ierr)
-case (5) ! GAFF2 (optional ABCG2)
+                          ichg_mode, vdw_rcut_ang, nthr, ff%gaff, ierr, q_ext_in)
+case (5) ! GAFF2 (ichg_mode: 0 = No, 1 = ABCG2, 3 = External .chg)
     call gaff_setup_model(2, natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                           use_conn_in, conn_dim, conn_in, chgnet_int, &
-                          use_qeq, vdw_rcut_ang, nthr, ff%gaff, ierr)
+                          ichg_mode, vdw_rcut_ang, nthr, ff%gaff, ierr, q_ext_in)
 case default
     ierr = 99
 end select
@@ -7808,21 +8018,49 @@ case (1)
     write(*,"(a,i6,a,i7,a,i7,a,i6)") " UFF terms:  Bonds=", ff%uff%nbond, &
           "  Angles=", ff%uff%nang, "  Torsions=", ff%uff%ntors, "  Inversions=", ff%uff%ninv
     if (ff%uff%use_qeq) then
-        write(*,"(a,f10.5,a,f10.5,a,f10.5)") " Fixed QEq charges:  Sum=", sum(ff%uff%q_fixed), &
-              "  Min=", minval(ff%uff%q_fixed), "  Max=", maxval(ff%uff%q_fixed)
+        if (ff%uff%ichg_mode == 3) then
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " External .chg charges: Sum=", sum(ff%uff%q_fixed), &
+                  "  Min=", minval(ff%uff%q_fixed), "  Max=", maxval(ff%uff%q_fixed)
+        else if (ff%uff%ichg_mode == 2) then
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " Fixed EQEq charges: Sum=", sum(ff%uff%q_fixed), &
+                  "  Min=", minval(ff%uff%q_fixed), "  Max=", maxval(ff%uff%q_fixed)
+        else
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " Fixed QEq charges:  Sum=", sum(ff%uff%q_fixed), &
+                  "  Min=", minval(ff%uff%q_fixed), "  Max=", maxval(ff%uff%q_fixed)
+        end if
+    else
+        write(*,"(a)") " Atomic charges:  Disabled (electrostatic term skipped)"
     end if
 case (2)
     write(*,"(a)") " Citation of MMFF94: T. A. Halgren, J. Comput. Chem., 17, 490-641 (1996)"
     write(*,"(a,i6,a,i7,a,i7,a,i6)") " MMFF94 terms:  Bonds=", ff%mmff%nbond, &
           "  Angles=", ff%mmff%nang, "  Torsions=", ff%mmff%ntors, "  OOP=", ff%mmff%noop
-    write(*,"(a,f10.5,a,f10.5,a,f10.5)") " MMFF94 charges:  Sum=", sum(ff%mmff%q_atm), &
-          "  Min=", minval(ff%mmff%q_atm), "  Max=", maxval(ff%mmff%q_atm)
+    if (ff%mmff%use_chg) then
+        if (ff%mmff%ichg_mode == 3) then
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " External .chg charges: Sum=", sum(ff%mmff%q_atm), &
+                  "  Min=", minval(ff%mmff%q_atm), "  Max=", maxval(ff%mmff%q_atm)
+        else
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " MMFF94 charges:  Sum=", sum(ff%mmff%q_atm), &
+                  "  Min=", minval(ff%mmff%q_atm), "  Max=", maxval(ff%mmff%q_atm)
+        end if
+    else
+        write(*,"(a)") " Atomic charges:  Disabled (electrostatic term skipped)"
+    end if
 case (3)
     write(*,"(a)") " Citation of MMFF94s: T. A. Halgren, J. Comput. Chem., 20, 720-748 (1999)"
     write(*,"(a,i6,a,i7,a,i7,a,i6)") " MMFF94s terms:  Bonds=", ff%mmff%nbond, &
           "  Angles=", ff%mmff%nang, "  Torsions=", ff%mmff%ntors, "  OOP=", ff%mmff%noop
-    write(*,"(a,f10.5,a,f10.5,a,f10.5)") " MMFF94s charges:  Sum=", sum(ff%mmff%q_atm), &
-          "  Min=", minval(ff%mmff%q_atm), "  Max=", maxval(ff%mmff%q_atm)
+    if (ff%mmff%use_chg) then
+        if (ff%mmff%ichg_mode == 3) then
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " External .chg charges: Sum=", sum(ff%mmff%q_atm), &
+                  "  Min=", minval(ff%mmff%q_atm), "  Max=", maxval(ff%mmff%q_atm)
+        else
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " MMFF94s charges:  Sum=", sum(ff%mmff%q_atm), &
+                  "  Min=", minval(ff%mmff%q_atm), "  Max=", maxval(ff%mmff%q_atm)
+        end if
+    else
+        write(*,"(a)") " Atomic charges:  Disabled (electrostatic term skipped)"
+    end if
 case (4, 5)
     if (ff%imethod == 4) then
         write(*,"(a)") " Citation of GAFF: J. Wang et al., J. Comput. Chem., 25, 1157-1174 (2004)"
@@ -7837,14 +8075,18 @@ case (4, 5)
               ff%gaff%n_fb_bond, " bond(s), ", ff%gaff%n_fb_ang, " angle(s), ", ff%gaff%n_fb_tor, " torsion(s)"
     end if
     if (ff%gaff%use_chg) then
-        write(*,"(a,f10.5,a,f10.5,a,f10.5)") " " // trim(merge("AM1-BCC", "ABCG2  ", ff%imethod == 4)) // &
-              " charges:  Sum=", sum(ff%gaff%q_atm), "  Min=", minval(ff%gaff%q_atm), "  Max=", maxval(ff%gaff%q_atm)
-        if (.not. ff%gaff%scf_all_conv) then
-            write(*,"(a)") " Warning: AM1 SCF did not reach tight convergence for >=1 molecule; charges may be approximate."
+        if (ff%gaff%ichg_mode == 3) then
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " External .chg charges: Sum=", sum(ff%gaff%q_atm), &
+                  "  Min=", minval(ff%gaff%q_atm), "  Max=", maxval(ff%gaff%q_atm)
+        else
+            write(*,"(a,f10.5,a,f10.5,a,f10.5)") " " // trim(merge("AM1-BCC", "ABCG2  ", ff%imethod == 4)) // &
+                  " charges:  Sum=", sum(ff%gaff%q_atm), "  Min=", minval(ff%gaff%q_atm), "  Max=", maxval(ff%gaff%q_atm)
+            if (.not. ff%gaff%scf_all_conv) then
+                write(*,"(a)") " Warning: AM1 SCF did not reach tight convergence for >=1 molecule; charges may be approximate."
+            end if
         end if
     else
-        write(*,"(a)") " " // trim(merge("AM1-BCC", "ABCG2  ", ff%imethod == 4)) // &
-              " charges:  Disabled (electrostatic term skipped)"
+        write(*,"(a)") " Atomic charges:  Disabled (electrostatic term skipped)"
     end if
 end select
 end subroutine ff_print_setup_info

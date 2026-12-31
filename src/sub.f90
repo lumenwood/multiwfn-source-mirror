@@ -49,7 +49,7 @@ do while(.true.)
 	write(*,*) "36 Invert phase of some orbitals"
 	write(*,*) "37 Split spatial orbitals as alpha and beta spin orbitals"
     write(*,*) "38 Make orbital occupations integer and satisfy Aufbau principle"
-	if (allocated(CObasa)) write(*,*) "39 Determine irreducible representation of orbitals and electronic state"
+	if (allocated(CObasa)) write(*,*) "39 Determine irreducible representation of orbitals"
 	read(*,*) isel
 	
 	if (isel==-1) then
@@ -3054,6 +3054,10 @@ call dealloEDF !Deallocate EDF information
 if (imode/=2) then
     if (allocated(a)) deallocate(a)
     if (allocated(connmat)) deallocate(connmat)
+    nconn_pbc=0
+    if (allocated(conn_pbc_i)) deallocate(conn_pbc_i)
+    if (allocated(conn_pbc_j)) deallocate(conn_pbc_j)
+    if (allocated(conn_pbc_sh)) deallocate(conn_pbc_sh)
 end if
 if (allocated(b)) deallocate(b)
 if (allocated(CO)) deallocate(CO)
@@ -5024,6 +5028,10 @@ integer infomode,iallowPBC
 !call walltime(iwalltime1)
 if (allocated(a)) then
     if (allocated(connmat)) deallocate(connmat)
+    nconn_pbc=0
+    if (allocated(conn_pbc_i)) deallocate(conn_pbc_i)
+    if (allocated(conn_pbc_j)) deallocate(conn_pbc_j)
+    if (allocated(conn_pbc_sh)) deallocate(conn_pbc_sh)
     allocate(connmat(ncenter,ncenter))
     if (infomode==1) then
 		write(*,*) "Generating bonding relationship..."
@@ -5059,6 +5067,73 @@ end if
 !        if (connmat(i,j)==1) write(*,*) i,j,connmat(i,j)
 !    end do
 !end do
+end subroutine
+
+
+!!--------- Store current in-cell (connmat) and cross-cell (conn_pbc_*) connectivity for PBC systems
+!! Preserves exact bonding (including boundary-atom bonds in drawmol) across geometry optimization.
+subroutine genconnmat_pbc_store
+use defvar
+implicit none
+integer :: iatm,jatm,ix,iy,iz,ixlim,iylim,izlim,ipass,nb
+real*8 :: covri,covrj,rcut,rcut2,ddx,ddy,ddz,dd2
+logical :: canon_pos
+
+if (.not.allocated(connmat)) call genconnmat(0,0)
+nconn_pbc=0
+if (allocated(conn_pbc_i)) deallocate(conn_pbc_i)
+if (allocated(conn_pbc_j)) deallocate(conn_pbc_j)
+if (allocated(conn_pbc_sh)) deallocate(conn_pbc_sh)
+if (.not.allocated(a).or.ifPBC<=0) return
+
+ixlim=0; iylim=0; izlim=0
+if (ifPBC>=1) ixlim=1
+if (ifPBC>=2) iylim=1
+if (ifPBC>=3) izlim=1
+
+do ipass=1,2
+    nb=0
+    do iatm=1,ncenter
+        if (a(iatm)%index==0) cycle
+        covri=covr(a(iatm)%index)
+        do jatm=iatm,ncenter
+            if (a(jatm)%index==0) cycle
+            covrj=covr(a(jatm)%index)
+            rcut=bondcrit*(covri+covrj)
+            rcut2=rcut*rcut
+            do iz=-izlim,izlim
+                do iy=-iylim,iylim
+                    do ix=-ixlim,ixlim
+                        if (ix==0.and.iy==0.and.iz==0) cycle
+                        if (iatm==jatm) then
+                            canon_pos=(ix>0.or.(ix==0.and.iy>0).or.(ix==0.and.iy==0.and.iz>0))
+                            if (.not.canon_pos) cycle
+                        end if
+                        ddx=a(jatm)%x-a(iatm)%x+ix*cellv1(1)+iy*cellv2(1)+iz*cellv3(1)
+                        ddy=a(jatm)%y-a(iatm)%y+ix*cellv1(2)+iy*cellv2(2)+iz*cellv3(2)
+                        ddz=a(jatm)%z-a(iatm)%z+ix*cellv1(3)+iy*cellv2(3)+iz*cellv3(3)
+                        dd2=ddx*ddx+ddy*ddy+ddz*ddz
+                        if (dd2<rcut2.and.dd2>1D-8) then
+                            nb=nb+1
+                            if (ipass==2) then
+                                conn_pbc_i(nb)=iatm
+                                conn_pbc_j(nb)=jatm
+                                conn_pbc_sh(1,nb)=ix
+                                conn_pbc_sh(2,nb)=iy
+                                conn_pbc_sh(3,nb)=iz
+                            end if
+                        end if
+                    end do
+                end do
+            end do
+        end do
+    end do
+    if (ipass==1) then
+        nconn_pbc=nb
+        allocate(conn_pbc_i(nconn_pbc),conn_pbc_j(nconn_pbc),conn_pbc_sh(3,nconn_pbc))
+        if (nconn_pbc==0) return
+    end if
+end do
 end subroutine
 
 

@@ -6605,9 +6605,9 @@ subroutine det_vib_irrep
       write(*, '(a)') ' 6 Switch to full point group (currently using largest Abelian subgroup)'
     end if
     if (imasswei == 1) then
-      write(*, '(a)') ' 7 Toggle mass-weighted inner product for purity, current: Yes (mass-weighted)'
+      write(*, '(a)') ' 7 Toggle mass weighting in purity calculation, current: Yes (mass-weighted)'
     else
-      write(*, '(a)') ' 7 Toggle mass-weighted inner product for purity, current: No (unweighted Cartesian)'
+      write(*, '(a)') ' 7 Toggle mass weighting in purity calculation, current: No (unweighted)'
     end if
     if (has_isotopes) then
       if (iuse_iso == 1) then

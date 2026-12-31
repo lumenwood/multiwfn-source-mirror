@@ -36,7 +36,7 @@ call set_color(C_BRIGHT_MAGENTA)
 write(*,*) "Multiwfn -- A Multifunctional Wavefunction Analyzer"
 call reset_color()
 call set_color(C_GREEN)
-write(*,*) "Version 2026.12.28 (release date is the same as version name)"
+write(*,*) "Version 2026.12.31 (release date is the same as version name)"
 call reset_color()
 write(*,*) "Developer: Tian Lu (Beijing Kein Research Center for Natural Sciences)"
 write(*,*) "Multiwfn official website: http://sobereva.com/multiwfn"
@@ -302,7 +302,7 @@ do while(.true.) !Main loop
 	    call FOD_wrapper
     else if (c200tmp=="oi") then
 	    call outORCAinp_wrapper
-    else if (c200tmp=="gi") then
+    else if (c200tmp=="gi".or.c200tmp=="gjf") then
         call outgjf_wrapper
     else if (c200tmp=="pi") then
         call outPSI4inp_wrapper
@@ -344,7 +344,7 @@ do while(.true.) !Main loop
 	    call outbmwfn_wrapper
     else if (c200tmp=="cif") then
 	    call outcif_wrapper
-    else if (c200tmp=="opt".or.c200tmp=="OPT") then
+    else if (c200tmp=="opt") then
         call geomopt_main
     else
         read(c200tmp,*,iostat=ierror) isel

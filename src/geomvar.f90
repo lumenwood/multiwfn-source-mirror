@@ -30,7 +30,7 @@ type :: opt_ctrl_t
     integer :: imethod = 1           ! 1 = UFF, 2 = MMFF94, 3 = MMFF94s, 4 = GAFF, 5 = GAFF2
     integer :: ialgo = 1             ! 1 = L-BFGS, 2 = CG (PR+), 3 = SD, 4 = FIRE
     integer :: iconv_preset = 2      ! 1 = Loose, 2 = Normal, 3 = Tight, 4 = Custom
-    integer :: max_cyc = 1000
+    integer :: max_cyc = 1500
     integer :: lbfgs_m = 10
     real(wp) :: tol_fmax = 4.5D-4    ! Hartree / Bohr
     real(wp) :: tol_frms = 3.0D-4    ! Hartree / Bohr
@@ -38,8 +38,11 @@ type :: opt_ctrl_t
     real(wp) :: max_step_bohr = 0.25_wp / b2a_ff
     real(wp) :: vdw_rcut_ang = 9.0_wp
     integer :: chgnet_int = 0
-    logical :: use_qeq = .true.
+    integer :: iuff_elec = 1         ! 0 = No, 1 = QEq, 2 = EQEq
+    integer :: immff_elec = 1        ! 0 = No, 1 = MMFF94
     logical :: use_gaff_chg = .true.
+    logical :: use_ext_chg = .false.
+    character(len=260) :: ext_chg_file = ""
     logical :: save_traj = .false.
     logical :: verbose = .true.
     character(len=200) :: traj_file = "opt_traj.xyz"
@@ -236,6 +239,140 @@ else
     s = "X "
 end if
 end function eleidx_to_sym
+
+
+!!---- Parse element symbol (case-insensitive) or atomic number token to Z (1..103; 0 if invalid)
+pure integer function parse_ele_token(tok)
+implicit none
+character(len=*), intent(in) :: tok
+character(len=16) :: s
+character(len=2) :: sym2
+integer :: l, c1, c2, z, ios, k
+logical :: all_digits
+
+parse_ele_token = 0
+s = adjustl(tok)
+l = len_trim(s)
+if (l <= 0) return
+
+all_digits = .true.
+do k = 1, l
+    c1 = iachar(s(k:k))
+    if (c1 < iachar('0') .or. c1 > iachar('9')) then
+        all_digits = .false.; exit
+    end if
+end do
+if (all_digits) then
+    read(s(1:l), *, iostat=ios) z
+    if (ios == 0 .and. z >= 1 .and. z <= 103) parse_ele_token = z
+    return
+end if
+
+if (l > 2) return
+sym2 = "  "
+c1 = iachar(s(1:1))
+if (c1 >= iachar('a') .and. c1 <= iachar('z')) c1 = c1 - 32
+sym2(1:1) = achar(c1)
+if (l == 2) then
+    c2 = iachar(s(2:2))
+    if (c2 >= iachar('A') .and. c2 <= iachar('Z')) c2 = c2 + 32
+    sym2(2:2) = achar(c2)
+end if
+do z = 1, 103
+    if (sym2 == eleidx_to_sym(z)) then
+        parse_ele_token = z
+        return
+    end if
+end do
+end function parse_ele_token
+
+
+!!---- Load and strictly validate atomic charges from a Multiwfn .chg file (ele x y z q)
+!!     Checks file existence, exact atom count, and atom-by-atom atomic number order.
+!!     ierr = 0: OK, 1: cannot open/not found, 2: atom count mismatch, 3: parse/value error, 4: element/order mismatch
+subroutine load_opt_chg_file(fname_in, natm, eleidx_ref, q_out, fname_clean, ierr)
+implicit none
+character(len=*), intent(in) :: fname_in
+integer, intent(in) :: natm, eleidx_ref(natm)
+real(wp), intent(out) :: q_out(natm)
+character(len=*), intent(out) :: fname_clean
+integer, intent(out) :: ierr
+
+character(len=260) :: fn
+character(len=512) :: line
+character(len=32) :: sym_tok
+integer :: lfn, iu, ios, natm_file, i, z_file
+real(wp) :: x_v, y_v, z_v, q_v
+logical :: exists
+
+ierr = 0; q_out = 0.0_wp; fname_clean = ""
+fn = adjustl(fname_in)
+lfn = len_trim(fn)
+if (lfn >= 2) then
+    if ((fn(1:1) == '"' .and. fn(lfn:lfn) == '"') .or. &
+        (fn(1:1) == "'" .and. fn(lfn:lfn) == "'")) then
+        fn = adjustl(fn(2:lfn-1))
+        lfn = len_trim(fn)
+    end if
+end if
+if (lfn <= 0) then
+    ierr = 1; return
+end if
+fname_clean = fn(1:lfn)
+
+inquire(file=trim(fname_clean), exist=exists)
+if (.not. exists) then
+    write(*,"(a)") " Error: Cannot find .chg file: " // trim(fname_clean)
+    ierr = 1; return
+end if
+
+open(newunit=iu, file=trim(fname_clean), status="old", action="read", iostat=ios)
+if (ios /= 0) then
+    write(*,"(a)") " Error: Failed to open .chg file: " // trim(fname_clean)
+    ierr = 1; return
+end if
+
+natm_file = 0
+do
+    read(iu, "(a)", iostat=ios) line
+    if (ios /= 0) exit
+    if (len_trim(line) == 0) cycle
+    natm_file = natm_file + 1
+end do
+if (natm_file /= natm) then
+    write(*,"(a,i0,a,i0,a)") " Error: Number of atoms in .chg file (", natm_file, &
+          ") does not match current system (", natm, ")!"
+    close(iu); ierr = 2; return
+end if
+
+rewind(iu)
+i = 0
+do
+    read(iu, "(a)", iostat=ios) line
+    if (ios /= 0) exit
+    if (len_trim(line) == 0) cycle
+    i = i + 1
+    read(line, *, iostat=ios) sym_tok, x_v, y_v, z_v, q_v
+    if (ios /= 0) then
+        write(*,"(a,i0,a)") " Error: Failed to parse line ", i, &
+              " of .chg file (expected format: element x y z charge)!"
+        close(iu); ierr = 3; return
+    end if
+    z_file = parse_ele_token(sym_tok)
+    if (z_file /= eleidx_ref(i)) then
+        write(*,"(a,i0,a,a,a,i0,a,a,a,i0,a)") " Error: Atomic order/element mismatch at atom ", i, &
+              "! Current system has ", trim(eleidx_to_sym(eleidx_ref(i))), " (Z=", eleidx_ref(i), &
+              "), but .chg file has ", trim(sym_tok), " (Z=", z_file, ")!"
+        close(iu); ierr = 4; return
+    end if
+    if (q_v /= q_v .or. abs(q_v) > 1.0D4) then
+        write(*,"(a,i0,a)") " Error: Invalid atomic charge value at atom ", i, " in .chg file!"
+        close(iu); ierr = 3; return
+    end if
+    q_out(i) = q_v
+end do
+close(iu)
+end subroutine load_opt_chg_file
 
 
 !!---- Write one frame of optimization trajectory in standard XYZ format (Angstrom)
@@ -892,16 +1029,16 @@ end module geomopt_mod
 subroutine geomopt_run_core(natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
                             use_conn_in, conn_dim, conn_in, is_frozen, &
                             imethod, ialgo, max_cyc, tol_fmax, tol_frms, tol_dxmax, &
-                            chgnet_int, use_qeq, vdw_rcut_ang, save_traj, traj_file, &
+                            chgnet_int, ichg_mode, vdw_rcut_ang, save_traj, traj_file, &
                             verbose, nthr, converged, ncyc, nfeval, e_init_au, e_final_au, &
                             fmax_final, frms_final, rmsd_ang, ierr)
 use geomopt_mod
 implicit none
 integer, intent(in) :: natm, eleidx(natm), pbc_dim, conn_dim
-integer, intent(in) :: imethod, ialgo, max_cyc, chgnet_int, nthr
+integer, intent(in) :: imethod, ialgo, max_cyc, chgnet_int, ichg_mode, nthr
 real(wp), intent(inout) :: xyz_bohr(3, natm)
 real(wp), intent(in) :: cellv_bohr(3, 3), tol_fmax, tol_frms, tol_dxmax, vdw_rcut_ang
-logical, intent(in) :: use_conn_in, is_frozen(natm), use_qeq, save_traj, verbose
+logical, intent(in) :: use_conn_in, is_frozen(natm), save_traj, verbose
 integer(2), intent(in) :: conn_in(conn_dim, conn_dim)
 character(len=*), intent(in) :: traj_file
 logical, intent(out) :: converged
@@ -919,7 +1056,8 @@ ctrl%tol_fmax = tol_fmax
 ctrl%tol_frms = tol_frms
 ctrl%tol_dxmax = tol_dxmax
 ctrl%chgnet_int = chgnet_int
-ctrl%use_qeq = use_qeq
+ctrl%iuff_elec = ichg_mode
+ctrl%use_gaff_chg = (ichg_mode /= 0)
 ctrl%vdw_rcut_ang = vdw_rcut_ang
 ctrl%save_traj = save_traj
 ctrl%traj_file = traj_file
@@ -930,7 +1068,7 @@ e_init_au = 0.0_wp; e_final_au = 0.0_wp; fmax_final = 0.0_wp; frms_final = 0.0_w
 
 call ff_setup(imethod, natm, eleidx, xyz_bohr, pbc_dim, cellv_bohr, &
               use_conn_in, conn_dim, conn_in, chgnet_int, &
-              use_qeq, vdw_rcut_ang, nthr, ff, ierr)
+              ichg_mode, vdw_rcut_ang, nthr, ff, ierr)
 if (ierr /= 0) return
 
 call geomopt_driver(ctrl, ff, natm, eleidx, is_frozen, xyz_bohr, res)
@@ -964,7 +1102,7 @@ type(ff_engine_t) :: ff
 type(opt_res_t) :: res
 integer, allocatable :: eleidx(:), frz_list(:), free_map(:)
 logical, allocatable :: is_frozen(:)
-real(wp), allocatable :: xyz_bohr(:,:), xyz_sub(:,:), mass_sub(:), hess_sub(:,:)
+real(wp), allocatable :: xyz_bohr(:,:), xyz_sub(:,:), mass_sub(:), hess_sub(:,:), q_ext(:), q_tmp(:)
 real(wp), allocatable :: freq_cm(:), mode_cart(:,:,:), mode_full(:,:,:), red_mass(:), frc_const(:)
 real(wp) :: cellv(3, 3), tmpchg, zpe_au, amp_ang, dmax_m, scl_m
 integer(2) :: dummy_conn(1, 1)
@@ -972,7 +1110,9 @@ integer :: isel, isel2, i, k, ia, nfrz, nfree, ndof_sub, conn_dim, ierr, itime1,
 integer :: iproj, nproj, nmode, nimag_sig, nimag_any, k1, k2
 logical :: use_conn_in, has_mol_conn, used_fd, is_lin, ok_setup
 character(len=2000) :: c2000tmp
+character(len=260) :: c260tmp, chg_fname
 character(len=200) :: c200tmp
+character(len=300) :: chg_str
 character(len=16) :: method_str, algo_str, conv_str
 character(len=2), allocatable :: gaff_atypes(:)
 
@@ -1020,15 +1160,19 @@ else
     ctrl%chgnet_int = 0
 end if
 
-allocate(eleidx(ncenter), is_frozen(ncenter), xyz_bohr(3, ncenter))
-is_frozen = .false.
+allocate(eleidx(ncenter), is_frozen(ncenter), xyz_bohr(3, ncenter), q_ext(ncenter))
+is_frozen = .false.; q_ext = 0.0_wp
 
 optmenu: do while (.true.)
     if (size(is_frozen) /= ncenter) then
-        deallocate(eleidx, is_frozen, xyz_bohr)
-        allocate(eleidx(ncenter), is_frozen(ncenter), xyz_bohr(3, ncenter))
-        is_frozen = .false.
+        deallocate(eleidx, is_frozen, xyz_bohr, q_ext)
+        allocate(eleidx(ncenter), is_frozen(ncenter), xyz_bohr(3, ncenter), q_ext(ncenter))
+        is_frozen = .false.; q_ext = 0.0_wp
+        ctrl%use_ext_chg = .false.; ctrl%ext_chg_file = ""
     end if
+    do i = 1, ncenter
+        eleidx(i) = a(i)%index
+    end do
 
     method_str = ff_method_name(ctrl%imethod)
 
@@ -1076,25 +1220,36 @@ optmenu: do while (.true.)
     else
         write(*,*) " 9 Toggle saving optimization trajectory, current: No"
     end if
-    if (ctrl%imethod == 1) then
-        if (ctrl%use_qeq) then
-            write(*,*) "10 Toggle QEq electrostatic interaction term for UFF, current: Yes"
+    if (ctrl%use_ext_chg) then
+        chg_str = "Loaded from " // trim(ctrl%ext_chg_file)
+    else if (ctrl%imethod == 1) then
+        if (ctrl%iuff_elec == 1) then
+            chg_str = "QEq"
+        else if (ctrl%iuff_elec == 2) then
+            chg_str = "EQEq"
         else
-            write(*,*) "10 Toggle QEq electrostatic interaction term for UFF, current: No"
+            chg_str = "No"
+        end if
+    else if (ctrl%imethod == 2 .or. ctrl%imethod == 3) then
+        if (ctrl%immff_elec == 1) then
+            chg_str = "MMFF94"
+        else
+            chg_str = "No"
         end if
     else if (ctrl%imethod == 4) then
         if (ctrl%use_gaff_chg) then
-            write(*,*) "10 Toggle AM1-BCC electrostatic interaction term for GAFF, current: Yes"
+            chg_str = "AM1-BCC"
         else
-            write(*,*) "10 Toggle AM1-BCC electrostatic interaction term for GAFF, current: No"
+            chg_str = "No"
         end if
-    else if (ctrl%imethod == 5) then
+    else
         if (ctrl%use_gaff_chg) then
-            write(*,*) "10 Toggle ABCG2 electrostatic interaction term for GAFF2, current: Yes"
+            chg_str = "ABCG2"
         else
-            write(*,*) "10 Toggle ABCG2 electrostatic interaction term for GAFF2, current: No"
+            chg_str = "No"
         end if
     end if
+    write(*,"(a)") " 10 Choose atomic charges for electrostatic interactions, current: " // trim(chg_str)
     write(*,"(a,i5)") " 11 Set net charge of system (for topology/charge perception), current:", ctrl%chgnet_int
     if (ifPBC > 0) then
         write(*,"(a,f6.2,a)") " 12 Set periodic vdW cutoff radius, current:", ctrl%vdw_rcut_ang, " Angstrom"
@@ -1106,7 +1261,7 @@ optmenu: do while (.true.)
     read(*,*) isel
 
     if (isel == 0) then
-        deallocate(eleidx, is_frozen, xyz_bohr)
+        deallocate(eleidx, is_frozen, xyz_bohr, q_ext)
         return
     else if (isel == -9) then
         if (allocated(a_org)) then
@@ -1183,6 +1338,10 @@ optmenu: do while (.true.)
         else if (isel2 == 3) then
             ctrl%iconv_preset = 3
             ctrl%tol_fmax = 1.5D-5; ctrl%tol_frms = 1.0D-5; ctrl%tol_dxmax = 6.0D-5
+            if (ctrl%max_cyc < 3000) then
+                ctrl%max_cyc = 3000
+                write(*,"(a)") " Note: Maximum number of optimization cycles has been automatically increased to 3000"
+            end if
         else if (isel2 == 4) then
             ctrl%iconv_preset = 4
             write(*,*) "Input Max force threshold in Hartree/Bohr (e.g. 4.5E-4):"
@@ -1193,7 +1352,7 @@ optmenu: do while (.true.)
             read(*,*) ctrl%tol_dxmax
         end if
     else if (isel == 7) then
-        write(*,*) "Input maximum number of optimization cycles (e.g. 1000):"
+        write(*,*) "Input maximum number of optimization cycles (e.g. 1500):"
         read(*,*) isel2
         if (isel2 > 0) ctrl%max_cyc = isel2
     else if (isel == 8) then
@@ -1232,16 +1391,64 @@ optmenu: do while (.true.)
                 ctrl%traj_file = "opt_traj.xyz"
             end if
         end if
-    else if (isel == 10 .and. ctrl%imethod == 1) then
-        ctrl%use_qeq = .not. ctrl%use_qeq
-        if (ctrl%use_qeq) then
-            write(*,"(a)") " Note: QEq charges will be computed once at the initial geometry and kept fixed during optimization."
-        end if
-    else if (isel == 10 .and. (ctrl%imethod == 4 .or. ctrl%imethod == 5)) then
-        ctrl%use_gaff_chg = .not. ctrl%use_gaff_chg
-        if (ctrl%use_gaff_chg) then
-            write(*,"(a)") " Note: " // trim(merge("AM1-BCC", "ABCG2  ", ctrl%imethod == 4)) // &
-                  " charges will be computed once at the initial geometry and kept fixed during optimization."
+    else if (isel == 10) then
+        write(*,*)
+        if (ctrl%imethod == 1) then
+            write(*,*) "Choose atomic charges for evaluating electrostatic interaction (UFF):"
+            write(*,*) "0 No (disable electrostatic interaction)"
+            write(*,*) "1 QEq (Charge Equilibration, Z = 1..103) [Default]"
+            write(*,*) "2 EQEq (Extended Charge Equilibration, Z = 1..84)"
+            write(*,*) "3 Load atomic charges from a .chg file"
+            read(*,*) isel2
+            if (isel2 == 0) then
+                ctrl%use_ext_chg = .false.; ctrl%iuff_elec = 0
+            else if (isel2 == 1) then
+                ctrl%use_ext_chg = .false.; ctrl%iuff_elec = 1
+                write(*,"(a)") " Note: QEq charges will be computed once at the initial geometry and kept fixed during optimization."
+            else if (isel2 == 2) then
+                ctrl%use_ext_chg = .false.; ctrl%iuff_elec = 2
+                write(*,"(a)") " Note: EQEq charges will be computed once at the initial geometry and kept fixed during optimization."
+            else if (isel2 == 3) then
+                call prompt_and_load_chg()
+            else
+                write(*,*) "Invalid selection, keeping current setting."
+            end if
+        else if (ctrl%imethod == 2 .or. ctrl%imethod == 3) then
+            write(*,"(a)") " Choose atomic charges for evaluating electrostatic interaction (" // trim(method_str) // "):"
+            write(*,*) "0 No (disable electrostatic interaction)"
+            write(*,*) "1 MMFF94 atomic charges [Default]"
+            write(*,*) "2 Load atomic charges from a .chg file"
+            read(*,*) isel2
+            if (isel2 == 0) then
+                ctrl%use_ext_chg = .false.; ctrl%immff_elec = 0
+            else if (isel2 == 1) then
+                ctrl%use_ext_chg = .false.; ctrl%immff_elec = 1
+            else if (isel2 == 2) then
+                call prompt_and_load_chg()
+            else
+                write(*,*) "Invalid selection, keeping current setting."
+            end if
+        else if (ctrl%imethod == 4 .or. ctrl%imethod == 5) then
+            write(*,"(a)") " Choose atomic charges for evaluating electrostatic interaction (" // trim(method_str) // "):"
+            write(*,*) "0 No (disable electrostatic interaction)"
+            if (ctrl%imethod == 4) then
+                write(*,*) "1 AM1-BCC atomic charges [Default]"
+            else
+                write(*,*) "1 ABCG2 atomic charges [Default]"
+            end if
+            write(*,*) "2 Load atomic charges from a .chg file"
+            read(*,*) isel2
+            if (isel2 == 0) then
+                ctrl%use_ext_chg = .false.; ctrl%use_gaff_chg = .false.
+            else if (isel2 == 1) then
+                ctrl%use_ext_chg = .false.; ctrl%use_gaff_chg = .true.
+                write(*,"(a)") " Note: " // trim(merge("AM1-BCC", "ABCG2  ", ctrl%imethod == 4)) // &
+                      " charges will be computed once at the initial geometry and kept fixed during optimization."
+            else if (isel2 == 2) then
+                call prompt_and_load_chg()
+            else
+                write(*,*) "Invalid selection, keeping current setting."
+            end if
         end if
     else if (isel == 11) then
         write(*,*) "Input integer net charge of the system (e.g. 0, -1, 1):"
@@ -1308,6 +1515,13 @@ optmenu: do while (.true.)
 
         if (ctrl%save_traj) then
             write(*,"(a)") " Optimization trajectory has been saved to " // trim(ctrl%traj_file)
+        end if
+
+        ! Store pre-optimization connectivity matrix so bonding stays consistent after optimization
+        if (ifPBC > 0) then
+            if (.not. allocated(connmat) .or. .not. allocated(conn_pbc_i)) call genconnmat_pbc_store
+        else
+            if (.not. allocated(connmat)) call genconnmat(0, 0)
         end if
 
         do i = 1, ncenter
@@ -1494,6 +1708,11 @@ optmenu: do while (.true.)
                     dmax_m = max(dmax_m, sqrt(sum(mode_cart(:, ia, 1)**2)))
                 end do
                 if (dmax_m > 1.0D-12) then
+                    if (ifPBC > 0) then
+                        if (.not. allocated(connmat) .or. .not. allocated(conn_pbc_i)) call genconnmat_pbc_store
+                    else
+                        if (.not. allocated(connmat)) call genconnmat(0, 0)
+                    end if
                     scl_m = (amp_ang / b2a_ff) / dmax_m
                     do ia = 1, nfree
                         i = free_map(ia)
@@ -1517,10 +1736,36 @@ end do optmenu
 
 contains
 
+    subroutine prompt_and_load_chg()
+    write(*,"(a)") " Input path of .chg file (must have identical atom count and atomic order to present system):"
+    read(*,"(a)") c260tmp
+    if (len_trim(c260tmp) == 0) then
+        write(*,*) "Cancelled, keeping current setting."
+        return
+    end if
+    allocate(q_tmp(ncenter))
+    call load_opt_chg_file(c260tmp, ncenter, eleidx, q_tmp, chg_fname, ierr)
+    if (ierr == 0) then
+        q_ext = q_tmp
+        ctrl%use_ext_chg = .true.
+        ctrl%ext_chg_file = trim(chg_fname)
+        write(*,"(a,i0,a)") " Successfully loaded atomic charges for ", ncenter, &
+              " atom(s) from " // trim(ctrl%ext_chg_file)
+        write(*,"(a,f10.5,a,f10.5,a,f10.5)") " Sum of charges: ", sum(q_ext), &
+              "   Min: ", minval(q_ext), "   Max: ", maxval(q_ext)
+        if (ifPBC > 0 .and. abs(sum(q_ext)) > 1.0D-3) then
+            write(*,"(a)") " Note: Sum of loaded charges is nonzero; periodic Ewald summation includes a uniform neutralizing background."
+        end if
+    else
+        write(*,*) "Failed to load .chg file; keeping current electrostatic setting."
+    end if
+    deallocate(q_tmp)
+    end subroutine prompt_and_load_chg
+
     subroutine setup_ff_from_mem(ff_out, ok)
     type(ff_engine_t), intent(out) :: ff_out
     logical, intent(out) :: ok
-    integer :: ii
+    integer :: ii, ichg_mode
     ok = .false.
     do ii = 1, ncenter
         eleidx(ii) = a(ii)%index
@@ -1532,20 +1777,41 @@ contains
     cellv(:, 2) = cellv2(:)
     cellv(:, 3) = cellv3(:)
     use_conn_in = (ifPBC == 0 .and. allocated(connmat) .and. (ifiletype == 11 .or. ifiletype == 13))
+    if (ctrl%use_ext_chg) then
+        ichg_mode = 3
+    else if (ctrl%imethod == 1) then
+        ichg_mode = ctrl%iuff_elec
+    else if (ctrl%imethod == 2 .or. ctrl%imethod == 3) then
+        ichg_mode = ctrl%immff_elec
+    else if (ctrl%use_gaff_chg) then
+        ichg_mode = 1
+    else
+        ichg_mode = 0
+    end if
     write(*,*)
     write(*,"(a)") " Setting up " // trim(method_str) // " topology and parameters..."
     if (use_conn_in) then
         conn_dim = ncenter
-        call ff_setup(ctrl%imethod, ncenter, eleidx, xyz_bohr, ifPBC, cellv, &
-                      .true., conn_dim, connmat, ctrl%chgnet_int, &
-                      merge(ctrl%use_qeq, ctrl%use_gaff_chg, ctrl%imethod == 1), &
-                      ctrl%vdw_rcut_ang, nthreads, ff_out, ierr)
+        if (ctrl%use_ext_chg) then
+            call ff_setup(ctrl%imethod, ncenter, eleidx, xyz_bohr, ifPBC, cellv, &
+                          .true., conn_dim, connmat, ctrl%chgnet_int, &
+                          ichg_mode, ctrl%vdw_rcut_ang, nthreads, ff_out, ierr, bondcrit, q_ext)
+        else
+            call ff_setup(ctrl%imethod, ncenter, eleidx, xyz_bohr, ifPBC, cellv, &
+                          .true., conn_dim, connmat, ctrl%chgnet_int, &
+                          ichg_mode, ctrl%vdw_rcut_ang, nthreads, ff_out, ierr, bondcrit)
+        end if
     else
         conn_dim = 1
-        call ff_setup(ctrl%imethod, ncenter, eleidx, xyz_bohr, ifPBC, cellv, &
-                      .false., conn_dim, dummy_conn, ctrl%chgnet_int, &
-                      merge(ctrl%use_qeq, ctrl%use_gaff_chg, ctrl%imethod == 1), &
-                      ctrl%vdw_rcut_ang, nthreads, ff_out, ierr)
+        if (ctrl%use_ext_chg) then
+            call ff_setup(ctrl%imethod, ncenter, eleidx, xyz_bohr, ifPBC, cellv, &
+                          .false., conn_dim, dummy_conn, ctrl%chgnet_int, &
+                          ichg_mode, ctrl%vdw_rcut_ang, nthreads, ff_out, ierr, bondcrit, q_ext)
+        else
+            call ff_setup(ctrl%imethod, ncenter, eleidx, xyz_bohr, ifPBC, cellv, &
+                          .false., conn_dim, dummy_conn, ctrl%chgnet_int, &
+                          ichg_mode, ctrl%vdw_rcut_ang, nthreads, ff_out, ierr, bondcrit)
+        end if
     end if
     if (ierr == 1) then
         if (ctrl%imethod == 1) then
@@ -1561,7 +1827,11 @@ contains
     else if (ierr == 5) then
         write(*,*) "Error: Invalid or degenerate periodic cell vectors!"
     else if (ierr == 6) then
-        write(*,*) "Error: Fixed QEq charge calculation failed! Try disabling QEq or checking input geometry"
+        write(*,*) "Error: Fixed QEq/EQEq charge calculation failed! Try changing option 10 or checking input geometry"
+    else if (ierr == 7) then
+        write(*,*) "Error: System contains element(s) without EQEq parameters (EQEq supports Z = 1..84); consider choosing QEq, .chg file, or No via option 10"
+    else if (ierr == 8) then
+        write(*,*) "Error: External atomic charges were not provided; please load a .chg file via option 10"
     else if (ierr == 10) then
         if (ctrl%imethod == 5) then
             write(*,"(a)") " Error: Cannot find data/gaff2.dat in current folder or in $Multiwfnpath/data/!"
@@ -1574,9 +1844,9 @@ contains
         if (ifPBC > 0) then
             write(*,"(a)") " Error: AM1-BCC/ABCG2 charge calculation failed! Note that infinite covalent periodic"
             write(*,"(a)") "        frameworks cannot use AM1-BCC/ABCG2 (discrete PBC molecular crystals are supported,"
-            write(*,"(a)") "        or disable AM1-BCC/ABCG2 electrostatic term via option 10)"
+            write(*,"(a)") "        or load a .chg file / disable electrostatics via option 10)"
         else
-            write(*,"(a)") " Error: AM1-BCC/ABCG2 charge calculation failed! Check net charge/geometry or disable via option 10"
+            write(*,"(a)") " Error: AM1-BCC/ABCG2 charge calculation failed! Check net charge/geometry, load a .chg file, or disable via option 10"
         end if
     else if (ierr /= 0) then
         write(*,"(a,i4)") " Error during force-field setup, error code:", ierr

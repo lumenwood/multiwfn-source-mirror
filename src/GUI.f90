@@ -193,7 +193,7 @@ call wgbut(idisright,"Show axis",ishowaxis,idisshowaxis)
 call wgbut(idisright,"Show+Sel. isosur#2",isosursec,idisisosursec)
 call swgatt(idisisosursec,"INACTIVE","STATUS") !User cannot select isosurface 2 when just entered this GUI, it must be activated by selecting an orbital
 if (imodlayout<=1) then !When imodlayout=2, make below widgets invisible to ensure the orbital selection box can be shown
-	call SWGSTP(0.05D0)
+	call SWGSTP(0.02D0)
 	call wgscl(idisright,"Bonding threshold",0D0,5D0,1.15D0,2,idisbondcrit)
 end if
 call SWGSTP(0.1D0)
@@ -534,7 +534,7 @@ else
 	call wgscl(idisright,"Isosurface value",drawisosurgui_lowlim,drawisosurgui_highlim,sur_value,5,idisisosurscl)
 end if
 if (imodlayout<=1) then
-	call SWGSTP(0.05D0)
+	call SWGSTP(0.02D0)
 	call wgscl(idisright,"Bonding threshold",0D0,5D0,1.15D0,2,idisbondcrit)
 	call SWGSTP(0.02D0)
 	call wgscl(idisright,"Radius of bonds",0D0,2D0,0.2D0,2,idisbondradius)
@@ -1842,6 +1842,10 @@ if (allocated(connmat)) then
     write(*,*) "Note: Connectivity is unset since bonding criterion has been changed"
     deallocate(connmat)
 end if
+nconn_pbc=0
+if (allocated(conn_pbc_i)) deallocate(conn_pbc_i)
+if (allocated(conn_pbc_j)) deallocate(conn_pbc_j)
+if (allocated(conn_pbc_sh)) deallocate(conn_pbc_sh)
 call drawmol
 end subroutine
 

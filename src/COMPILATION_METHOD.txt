@@ -1,5 +1,8 @@
 This document introduces how to compile Multiwfn in Linux by Intel Fortran compiler (ifort), the compiler version I am using is 19.0.1.144, my system is CentOS 6.1 64bit. I assume that you have logged on your system as root.
-PS: I cannot guarantee that compiling Multiwfn using gfortran could be successful. Whenever possible, please use ifort.
+
+PS1: I cannot guarantee that compiling Multiwfn using gfortran could be successful. Whenever possible, please use ifort. If you are using relatively new version of ifort or ifx, it is suggested to use -qmkl to replace -mkl in Makefile.
+
+PS2: To obtain best calculation performance, if you are using Intel CPU, in Makefile it is suggested to replace "SIMD = -msse3" with "SIMD = -xHost"; if you are using AMD CPU with AVX2 supported, replace "SIMD = -msse3" with "SIMD = -march=core-avx2".
 
 
 Common steps of compilation of Multiwfn:
@@ -18,9 +21,9 @@ If you are using Ubuntu system, you can also directly run "apt install libmotif-
 
 Also ensure that you have installed mesa-libGL-devel and mesa-libGLU-devel packages, in CentOS/RHEL you can use "yum install libGL-devel libGLU-devel" to install them.
 
-3 Go to /sob/Multiwfn folder, then run "make -j". On a common 8-cores computer, the compilation takes about 15 minutes.
+3 Go to /sob/Multiwfn folder, then run "make -j". On a common 8-cores CPU, the compilation takes about 1 minutes.
 
-If no any exception occurs, you will find executable files "Multiwfn" and "Multiwfn_noGUI" in current folder. Many example files, useful scripts, and auxiliary files, are all provided in binary package of Multiwfn, which can be downloaded from http://sobereva.com/multiwfn.
+If no any exception occurs, you will find executable files "Multiwfn" and "Multiwfn_noGUI" in current folder. Many example files, useful scripts, external data files, auxiliary files, html viewers, are all provided in binary package of Multiwfn, which can be downloaded from http://sobereva.com/multiwfn.
 
 If this is the first time you use Linux version of Multiwfn, do not forget to read Section 2.1.2 of the manual to know how to prepare the running environment.
 
